@@ -33,7 +33,6 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then BIN="agentomniguard.exe"; fi
           go build -tags "$AOG_BUILD_TAGS" -ldflags "-s -w" -o "$BIN" ./cmd/agentomniguard
           ./"$BIN" --version
-          ./"$BIN" rules --json > /dev/null
           ./"$BIN" rules | wc -l
 
   cross-build:

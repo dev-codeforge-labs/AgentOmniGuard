@@ -19,7 +19,7 @@ Global flags:
 | `warmup` | Scans the repository once and caches detected stacks and metadata in `.agentomniguard/cache/index.json`. |
 | `doctor` | Checks git status/ownership, installed hooks, detected stacks, and available language toolchains (`mvn`, `gradle`, `go`, `dotnet`, `python`, `pytest`, `cargo`, `tsc`, `ng`, etc.). |
 | `check [files...]` | Runs checks manually (`--gate fast\|full`, `--format text\|json\|sarif\|markdown`, `--no-scope` to scan full files instead of only session changes). |
-| `rules [--lang <stack>] [--json]` | Prints all registered rules with their effective severity, gate, and enabled status. |
+| `rules [--lang <stack>] [--category <cat>] [--enabled]` | Prints all registered rules with their effective severity, gate, and enabled status. |
 | `hook --agent claude\|gemini\|codex` | Hook entry point invoked automatically by the coding agent. |
 | `capture [--out <dir>]` | Captures raw hook payloads and redacted environment variables for debugging. |
 | `handoff` | Generates `AI_HANDOFF_CONTEXT.md` on demand for the current session. |
