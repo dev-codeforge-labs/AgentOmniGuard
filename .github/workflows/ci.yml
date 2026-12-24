@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CGO_ENABLED: "0"
+  AOG_BUILD_TAGS: "grammar_subset,grammar_subset_java,grammar_subset_c_sharp,grammar_subset_python,grammar_subset_rust,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_javascript,grammar_subset_angular,grammar_subset_html,grammar_subset_sql"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run unit and E2E test suite
+        run: go test -count=1 -tags "$AOG_BUILD_TAGS" ./...
+        shell: bash
+      - name: Build static binary and smoke test
+        shell: bash
+        run: |
+          BIN="agentomniguard"
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN="agentomniguard.exe"; fi
+          go build -tags "$AOG_BUILD_TAGS" -ldflags "-s -w" -o "$BIN" ./cmd/agentomniguard
+          ./"$BIN" --version
+          ./"$BIN" rules | head -n 20
+
+  cross-build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-compile static binaries (windows/amd64, linux/amd64, linux/arm64, darwin/arm64)
+        run: |
+          mkdir -p dist
+          for target in "windows amd64 .exe" "linux amd64 " "linux arm64 " "darwin arm64 "; do
+            set -- $target
+            GOOS=$1 GOARCH=$2 go build -tags "$AOG_BUILD_TAGS" -ldflags "-s -w" \
+              -o "dist/agentomniguard-$1-$2$3" ./cmd/agentomniguard
+          done
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentomniguard-binaries
+          path: dist/

@@ -1,0 +1,26 @@
+# Binaries
+/agentomniguard
+/agentomniguard.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Test & coverage output
+*.test
+*.out
+coverage.*
+
+# Local AgentOmniGuard state
+.agentomniguard/
+AI_HANDOFF_CONTEXT.md
+AI_SOLUTION.md
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

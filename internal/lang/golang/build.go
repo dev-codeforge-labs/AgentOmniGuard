@@ -1,0 +1,345 @@
+package golang
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+)
+
+// BuildRunner implements lang.BuildRunner for Go stacks using `go vet` and `go test -json`.
+type BuildRunner struct {
+	runner proc.Runner
+	env    map[string]string
+}
+
+// NewBuildRunner constructs a Go BuildRunner backed by r.
+func NewBuildRunner(r proc.Runner) *BuildRunner {
+	if r == nil {
+		r = proc.NewRunner()
+	}
+	return &BuildRunner{runner: r}
+}
+
+func (*BuildRunner) ID() project.StackKind { return project.StackGo }
+
+func (b *BuildRunner) effectiveEnv() map[string]string {
+	if b.env != nil {
+		return b.env
+	}
+	env := make(map[string]string)
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// Compile runs `go vet` on the affected Go packages (which compiles AND checks vet diagnostics).
+func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
+	tool, ok := project.LocateTool("go", b.effectiveEnv(), runtime.GOOS == "windows")
+	if !ok {
+		return lang.BuildOutcome{
+			CompileOK: true,
+			Notes:     []string{"Go executable not found on PATH; Go vet/compile skipped."},
+		}, nil
+	}
+
+	pkgs := affectedGoPackages(stack, changedFiles, 20)
+	if len(pkgs) == 0 {
+		pkgs = []string{"./..."}
+	}
+	args := append([]string{}, tool.Command...)
+	args = append(args, "vet")
+	args = append(args, pkgs...)
+
+	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	if err != nil {
+		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("go vet invocation failed: %v", err)}}, nil
+	}
+	if res.TimedOut {
+		return lang.BuildOutcome{CompileOK: false, Notes: []string{"go vet timed out."}}, nil
+	}
+	if res.ExitCode == 0 {
+		return lang.BuildOutcome{CompileOK: true}, nil
+	}
+
+	findings := ParseGoCompilerOutput(res.Output, stack.RelRoot)
+	if len(findings) == 0 {
+		file := relOrDefault(stack.RelRoot, "go.mod")
+		findings = append(findings, model.Finding{
+			RuleID:      "AOG-COMP-001",
+			Title:       "Go build/vet failed",
+			Category:    model.CategoryCompilation,
+			Severity:    model.SeverityBlocker,
+			Engine:      "go-vet",
+			Language:    "go",
+			File:        file,
+			Message:     strings.TrimSpace(res.Output),
+			Remediation: "Fix the Go compiler or go vet error reported above.",
+			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "go-vet-failed"),
+		})
+	}
+	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
+}
+
+// RunAffectedTests runs `go test -json -count=1` on the affected Go packages.
+func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack, changedFiles []string, opts lang.TestOptions) (lang.TestOutcome, error) {
+	if strings.EqualFold(opts.Scope, "none") {
+		return lang.TestOutcome{}, nil
+	}
+	tool, ok := project.LocateTool("go", b.effectiveEnv(), runtime.GOOS == "windows")
+	if !ok {
+		return lang.TestOutcome{Notes: []string{"Go executable not found on PATH; Go tests skipped."}}, nil
+	}
+
+	maxPkgs := opts.MaxClasses
+	if maxPkgs <= 0 {
+		maxPkgs = 20
+	}
+	var pkgs []string
+	if strings.EqualFold(opts.Scope, "all") {
+		pkgs = []string{"./..."}
+	} else {
+		pkgs = affectedGoPackages(stack, changedFiles, maxPkgs)
+		if len(pkgs) == 0 {
+			return lang.TestOutcome{Notes: []string{"No affected Go packages matched the edited files."}}, nil
+		}
+	}
+
+	args := append([]string{}, tool.Command...)
+	args = append(args, "test", "-json", "-count=1")
+	args = append(args, pkgs...)
+
+	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	if err != nil {
+		return lang.TestOutcome{Notes: []string{fmt.Sprintf("go test failed to start: %v", err)}}, nil
+	}
+	if res.TimedOut {
+		return lang.TestOutcome{Notes: []string{"go test timed out."}}, nil
+	}
+
+	findings := ParseGoTestJSON(res.Output, stack.RelRoot)
+	if res.ExitCode != 0 && len(findings) == 0 {
+		// Fallback: maybe test compilation failed inside go test
+		findings = ParseGoCompilerOutput(res.Output, stack.RelRoot)
+		if len(findings) == 0 {
+			file := relOrDefault(stack.RelRoot, "go.mod")
+			findings = append(findings, model.Finding{
+				RuleID:      "AOG-TEST-001",
+				Title:       "Go test execution failed",
+				Category:    model.CategoryTestFailure,
+				Severity:    model.SeverityBlocker,
+				Engine:      "go-test",
+				Language:    "go",
+				File:        file,
+				Message:     "go test exited with non-zero status.",
+				Remediation: "Run 'go test' on the failing package and fix the test or code error.",
+				Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, "go-test-failed"),
+			})
+		}
+	}
+	return lang.TestOutcome{Findings: findings}, nil
+}
+
+func affectedGoPackages(stack project.Stack, changedFiles []string, maxPkgs int) []string {
+	seen := make(map[string]bool)
+	for _, f := range changedFiles {
+		nf := filepath.ToSlash(filepath.Clean(f))
+		if !strings.EqualFold(filepath.Ext(nf), ".go") {
+			if strings.EqualFold(filepath.Base(nf), "go.mod") {
+				return []string{"./..."}
+			}
+			continue
+		}
+		relToStack := nf
+		if stack.RelRoot != "" {
+			if !strings.HasPrefix(nf, stack.RelRoot+"/") {
+				continue
+			}
+			relToStack = strings.TrimPrefix(nf, stack.RelRoot+"/")
+		}
+		dir := filepath.ToSlash(filepath.Dir(relToStack))
+		if dir == "." || dir == "" {
+			seen["."] = true
+		} else {
+			seen["./"+dir] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	if len(out) > maxPkgs {
+		out = out[:maxPkgs]
+	}
+	return out
+}
+
+// --- Go compiler / go vet output parser ---
+
+// Matches `path/to/file.go:12:5: undefined: foo` or `path\to\file.go:12: message`
+var reGoDiag = regexp.MustCompile(`^([^\s:]+\.go):(\d+):(?:(\d+):)?\s*(.+)$`)
+
+// ParseGoCompilerOutput parses `go build` / `go vet` error diagnostics into BLOCKER findings.
+func ParseGoCompilerOutput(output, stackRelRoot string) []model.Finding {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	var out []model.Finding
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if m := reGoDiag.FindStringSubmatch(line); m != nil {
+			ln, _ := strconv.Atoi(m[2])
+			col, _ := strconv.Atoi(m[3])
+			rel := relOrDefault(stackRelRoot, filepath.ToSlash(strings.TrimPrefix(m[1], "./")))
+			msg := strings.TrimSpace(m[4])
+			out = append(out, model.Finding{
+				RuleID:      "AOG-COMP-001",
+				Title:       "Go compilation or vet error",
+				Category:    model.CategoryCompilation,
+				Severity:    model.SeverityBlocker,
+				Engine:      "go-vet",
+				Language:    "go",
+				File:        rel,
+				Line:        ln,
+				Column:      col,
+				Message:     msg,
+				Remediation: "Fix the Go compiler or go vet error at the reported line.",
+				Fingerprint: change.ComputeFingerprint("AOG-COMP-001", rel, msg),
+			})
+		}
+	}
+	return out
+}
+
+// --- `go test -json` NDJSON parser ---
+
+type goTestEvent struct {
+	Action  string  `json:"Action"`
+	Package string  `json:"Package"`
+	Test    string  `json:"Test"`
+	Output  string  `json:"Output"`
+	Elapsed float64 `json:"Elapsed"`
+}
+
+var reGoTestFileLine = regexp.MustCompile(`([A-Za-z0-9_.-]+_test\.go):(\d+):`)
+
+// ParseGoTestJSON parses `go test -json` output into BLOCKER AOG-TEST-001 findings.
+func ParseGoTestJSON(output, stackRelRoot string) []model.Finding {
+	outputs := make(map[string][]string) // "pkg#test" -> lines
+	var failedOrder []string
+	failedSet := make(map[string]bool)
+	var failedPkgs []string
+
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev goTestEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if ev.Test != "" {
+			key := ev.Package + "#" + ev.Test
+			if ev.Action == "output" {
+				t := strings.TrimRight(ev.Output, "\r\n")
+				if t != "" && !strings.HasPrefix(t, "=== RUN") && !strings.HasPrefix(t, "--- FAIL:") {
+					outputs[key] = append(outputs[key], strings.TrimSpace(t))
+				}
+			} else if ev.Action == "fail" && !failedSet[key] {
+				failedSet[key] = true
+				failedOrder = append(failedOrder, key)
+			}
+		} else if ev.Action == "fail" && ev.Package != "" {
+			failedPkgs = append(failedPkgs, ev.Package)
+		}
+	}
+
+	var out []model.Finding
+	for _, key := range failedOrder {
+		pkg, testName, _ := strings.Cut(key, "#")
+		// Skip parent test if a subtest `TestFoo/sub` also failed (avoid duplicate noise).
+		hasFailedSubtest := false
+		for _, other := range failedOrder {
+			if strings.HasPrefix(other, key+"/") {
+				hasFailedSubtest = true
+				break
+			}
+		}
+		if hasFailedSubtest {
+			continue
+		}
+
+		lines := outputs[key]
+		if len(lines) > 15 {
+			lines = lines[len(lines)-15:]
+		}
+		joined := strings.Join(lines, "\n")
+		file := relOrDefault(stackRelRoot, pkg)
+		lineNo := 0
+		if m := reGoTestFileLine.FindStringSubmatch(joined); m != nil {
+			file = relOrDefault(stackRelRoot, m[1])
+			lineNo, _ = strconv.Atoi(m[2])
+		}
+		summary := fmt.Sprintf("Go test %s failed", testName)
+		if len(lines) > 0 {
+			summary += ": " + lines[len(lines)-1]
+		}
+		out = append(out, model.Finding{
+			RuleID:      "AOG-TEST-001",
+			Title:       "Failing Go test",
+			Category:    model.CategoryTestFailure,
+			Severity:    model.SeverityBlocker,
+			Engine:      "go-test",
+			Language:    "go",
+			File:        file,
+			Line:        lineNo,
+			Message:     summary,
+			Remediation: "Fix the failing Go test or production regression.",
+			Detail:      map[string]string{"test": key, "output": joined},
+			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, key),
+		})
+	}
+
+	if len(out) == 0 && len(failedPkgs) > 0 {
+		for _, p := range failedPkgs {
+			out = append(out, model.Finding{
+				RuleID:      "AOG-TEST-001",
+				Title:       "Failing Go package",
+				Category:    model.CategoryTestFailure,
+				Severity:    model.SeverityBlocker,
+				Engine:      "go-test",
+				Language:    "go",
+				File:        relOrDefault(stackRelRoot, p),
+				Message:     fmt.Sprintf("Package %s failed tests or test build.", p),
+				Remediation: "Run 'go test' on the failing package and fix the errors.",
+				Fingerprint: change.ComputeFingerprint("AOG-TEST-001", p, "pkg-fail"),
+			})
+		}
+	}
+	return out
+}
+
+func relOrDefault(relRoot, file string) string {
+	if relRoot == "" || relRoot == "." {
+		return filepath.ToSlash(file)
+	}
+	return filepath.ToSlash(filepath.Join(relRoot, file))
+}

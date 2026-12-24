@@ -1,0 +1,123 @@
+# AgentOmniGuard built-in defaults.
+# Single source of truth for default values and known keys (except inside
+# the free-form maps "rules" and "consult.commands").
+
+exclude:
+  - "**/generated/**"
+  - "**/target/**"
+  - "**/build/**"
+  - "**/bin/**"
+  - "**/obj/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/.venv/**"
+  - "**/__pycache__/**"
+
+languages:
+  enabled:
+    - java
+    - go
+    - csharp
+    - python
+    - rust
+    - typescript
+    - react
+    - angular
+
+build:
+  maven:
+    useDaemon: true
+    offlineFirst: true
+    extraArgs: []
+  gradle:
+    extraArgs: []
+  dotnet:
+    extraArgs: []
+  go:
+    extraArgs: []
+  cargo:
+    extraArgs: []
+  python:
+    extraArgs: []
+  node:
+    extraArgs: []
+
+fastGate:
+  enabled: true
+  budgetMillis: 3000
+  compileErrors: advise      # advise | block
+
+fullGate:
+  enabled: true
+  budgetSeconds: 540
+  maxConsecutiveBlocks: 3
+
+tests:
+  scope: affected            # affected | module | all | none
+  maxClasses: 50
+  includeIntegration: false
+  unrelatedFailures: advise  # advise | block
+
+linters:
+  external: true             # run optional native linters (ruff, golangci-lint, clippy, eslint) when on PATH
+
+# Per-rule overrides: { <ruleId>: { enabled, severity, exclude, <rule option>... } }
+rules: {}
+
+suppressions:
+  allowAgentAdded: true
+
+deps:
+  osv:
+    enabled: true
+    timeoutSeconds: 5
+
+api:
+  publicPackages: []
+
+arch:
+  rules: []
+
+report:
+  maxFindings: 15
+  maxChars: 6000
+  ascii: true
+  adviseOnPostEdit: true
+  sarif: false
+
+loop:
+  repeatThreshold: 3
+  oscillationWindow: 6
+  noProgressWindow: 5
+  maxBlockedRuns: 12
+  maxSnapshots: 20
+
+handoff:
+  copyToProjectRoot: true
+  maxFileLines: 400
+  maxDiffLines: 300
+  transcriptMessages: 6
+  redactPatterns: []
+
+consult:
+  enabled: false
+  order:
+    - gemini
+    - codex
+    - claude
+  timeoutSeconds: 300
+  claude:
+    model: "claude-opus-4-6"
+  commands: {}
+
+notify:
+  terminalBell: true
+  sound: true
+  toast: true
+  consultation: false
+  ntfy:
+    enabled: false
+    url: ""
+
+state:
+  retentionDays: 7
