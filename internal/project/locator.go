@@ -126,7 +126,11 @@ func windowsPathExtensions(env map[string]string, name string) []string {
 	}
 	for _, ext := range strings.Split(pathext, ";") {
 		if ext = strings.TrimSpace(ext); ext != "" {
-			suffixes = append(suffixes, ext)
+			low := strings.ToLower(ext)
+			suffixes = append(suffixes, low)
+			if low != ext {
+				suffixes = append(suffixes, ext)
+			}
 		}
 	}
 	return suffixes

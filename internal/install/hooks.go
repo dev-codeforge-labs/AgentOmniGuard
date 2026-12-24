@@ -98,7 +98,11 @@ func SettingsPath(agent model.AgentKind, scope, projectRoot, userHome string) (s
 // On Windows, Gemini CLI and Codex (commandWindows) execute hooks via PowerShell,
 // where a quoted path requires the call operator '& "C:/..."'.
 func LauncherFor(agent model.AgentKind, exePath string, windows bool) string {
-	quoted := `"` + filepath.ToSlash(exePath) + `"`
+	norm := filepath.ToSlash(exePath)
+	if windows {
+		norm = strings.ReplaceAll(norm, `\`, "/")
+	}
+	quoted := `"` + norm + `"`
 	if windows && (agent == model.AgentGemini || agent == model.AgentCodex) {
 		return "& " + quoted
 	}
