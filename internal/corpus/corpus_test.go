@@ -72,7 +72,8 @@ func checkTree(t *testing.T, root string, step int) {
 			return err
 		}
 		rel, _ := filepath.Rel(root, path)
-		if info, err := d.Info(); err != nil || info.Size() > maxFileSize || !gate.IsRelevantFile(filepath.ToSlash(rel)) {
+		// An empty file cannot be an unchanged one: an empty baseline means that the file is new.
+		if info, err := d.Info(); err != nil || info.Size() == 0 || info.Size() > maxFileSize || !gate.IsRelevantFile(filepath.ToSlash(rel)) {
 			return nil
 		}
 		if seen++; seen%step == 0 {

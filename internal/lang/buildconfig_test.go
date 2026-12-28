@@ -133,6 +133,26 @@ func TestBuildSettingsReachTheCommands(t *testing.T) {
 	}
 }
 
+// TestMavenGoesOnlineForAPluginNeverUsed: the first tests on a new machine blocked the agent.
+func TestMavenGoesOnlineForAPluginNeverUsed(t *testing.T) {
+	fakeTools(t, "mvn")
+	// What Maven 3.9 says with an empty local repository.
+	rec := &recorder{answer: func(command string) proc.Result {
+		if strings.Contains(command, "surefire:test") && strings.Contains(command, " -o ") {
+			return proc.Result{ExitCode: 1, Output: "[ERROR] No plugin found for prefix 'surefire' in the current project and in the plugin groups " +
+				"[org.apache.maven.plugins, org.codehaus.mojo] available from the repositories [local (/home/x/.m2/repository), " +
+				"central (https://repo.maven.apache.org/maven2)] -> [Help 1]"}
+		}
+		return proc.Result{}
+	}}
+	stack := project.Stack{Kind: project.StackJava, BuildTool: project.ToolMaven, AbsRoot: t.TempDir()}
+	buildAndTest(t, java.NewBuildRunner(rec), config.Default(), stack, nil, "all")
+	last := rec.commands[len(rec.commands)-1]
+	if !strings.Contains(last, "surefire:test") || strings.Contains(last, " -o ") {
+		t.Errorf("the tests were not run again online: %q", rec.commands)
+	}
+}
+
 func TestJavaTestsOfOneModuleDoNotFailInTheOthers(t *testing.T) {
 	fakeTools(t, "mvn", "gradle")
 	root := t.TempDir()
