@@ -1,8 +1,11 @@
 package python
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
@@ -61,12 +64,30 @@ func (Analyzer) IsTestFile(relPath string, _ *project.Stack) bool {
 		strings.Contains(low, "/test/") || strings.HasPrefix(low, "test/")
 }
 
+// reLazyImport matches the soft keyword of an explicit lazy import (PEP 810, Python 3.15).
+var reLazyImport = regexp.MustCompile(`(?m)((?:^|;)[ \t]*)(lazy[ \t]+)(import|from)\b`)
+
+// parsePython parses source. The grammar does not know lazy imports, so when it reports an error
+// they are read as plain ones, padded so that every line and the names after them keep their place.
+func parsePython(source []byte) (*syntax.ParsedTree, error) {
+	tree, err := syntax.Parse(syntax.LangPython, source)
+	if err != nil || !tree.HasError() || !reLazyImport.Match(source) {
+		return tree, err
+	}
+	tree.Close()
+	plain := reLazyImport.ReplaceAllFunc(source, func(m []byte) []byte {
+		g := reLazyImport.FindSubmatch(m)
+		return slices.Concat(g[1], g[3], bytes.Repeat([]byte(" "), len(g[2])))
+	})
+	return syntax.Parse(syntax.LangPython, plain)
+}
+
 // AnalyzeFile parses Python source with gotreesitter and runs fast deterministic AST rules.
 func (a Analyzer) AnalyzeFile(_ context.Context, fc lang.FileContext) ([]model.Finding, error) {
 	if !strings.EqualFold(filepath.Ext(fc.RelPath), ".py") {
 		return nil, nil
 	}
-	tree, err := syntax.Parse(syntax.LangPython, fc.Content)
+	tree, err := parsePython(fc.Content)
 	if err != nil {
 		return nil, err
 	}

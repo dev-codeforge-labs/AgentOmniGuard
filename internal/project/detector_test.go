@@ -125,3 +125,67 @@ func TestFindOnPathWindowsPrefersCmdOverExtensionlessUnixScript(t *testing.T) {
 		t.Errorf("Windows FindOnPath(\"mvn\") = %q, want mvn.cmd (must not return bare Unix script)", got)
 	}
 }
+
+func TestGradleIncludeWithSeveralModules(t *testing.T) {
+	for name, settings := range map[string]string{
+		"one line":   "include 'a', 'b', 'nested:c'\n",
+		"many lines": "include 'a',\n        'b',\n        ':nested:c'\n",
+		"kotlin":     "rootProject.name = \"x\"\ninclude(\n    \"a\",\n    \"b\",\n    \":nested:c\"\n)\n",
+		"separate":   "include 'a'\ninclude ':b' // , 'old'\ninclude(':nested:c')\n",
+		"comments":   "/* include 'old' */\n// include 'old'\ninclude 'a', 'b', 'nested:c'\nincludeBuild 'old'\n",
+	} {
+		root := t.TempDir()
+		writeFixtureFile(t, filepath.Join(root, "settings.gradle"), settings)
+		for _, dir := range []string{"a", "b", "nested/c", "old"} {
+			writeFixtureFile(t, filepath.Join(root, dir, "build.gradle"), "plugins { id 'java' }\n")
+		}
+		repo, err := Detect(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var modules []string
+		for _, m := range repo.Stacks[0].Modules {
+			modules = append(modules, m.RelPath)
+		}
+		if got := strings.Join(modules, ","); got != "a,b,nested/c" {
+			t.Errorf("%s: modules %q", name, got)
+		}
+		if len(repo.Stacks) != 2 || repo.Stacks[1].RelRoot != "old" { // the build that is not included
+			t.Errorf("%s: expected one build plus the one that is not included, got %+v", name, repo.Stacks)
+		}
+	}
+}
+
+func TestSpringBootGeneration(t *testing.T) {
+	const web = "<dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies>"
+	parent := func(version string) string {
+		return "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>" +
+			version + "</version></parent><artifactId>a</artifactId>" + web + "</project>"
+	}
+	bom := "<project><artifactId>a</artifactId><properties><boot.version>3.4.1</boot.version></properties><dependencyManagement><dependencies><dependency>" +
+		"<groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>${boot.version}</version><type>pom</type><scope>import</scope>" +
+		"</dependency></dependencies></dependencyManagement>" + web + "</project>"
+	for name, tc := range map[string]struct {
+		file, content string
+		jakarta, old  bool
+	}{
+		"parent 3":        {"pom.xml", parent("3.3.0"), true, false},
+		"parent 4":        {"pom.xml", parent("4.0.0"), true, false},
+		"parent 2":        {"pom.xml", parent("2.7.18"), false, true},
+		"imported BOM":    {"pom.xml", bom, true, false},
+		"unknown version": {"pom.xml", "<project><artifactId>a</artifactId>" + web + "</project>", false, false},
+		"gradle plugin 3": {"build.gradle", "plugins { id 'org.springframework.boot' version '3.2.1' }\n", true, false},
+		"kotlin plugin 2": {"build.gradle.kts", "plugins { id(\"org.springframework.boot\") version \"2.7.18\" }\n", false, true},
+	} {
+		root := t.TempDir()
+		writeFixtureFile(t, filepath.Join(root, tc.file), tc.content)
+		repo, err := Detect(root)
+		if err != nil || len(repo.Stacks) != 1 {
+			t.Fatalf("%s: %+v, %v", name, repo, err)
+		}
+		st := repo.Stacks[0]
+		if !st.HasFramework("spring-boot") || st.HasFramework("jakarta") != tc.jakarta || st.HasFramework("spring-boot-2") != tc.old {
+			t.Errorf("%s: frameworks %v", name, st.Frameworks)
+		}
+	}
+}

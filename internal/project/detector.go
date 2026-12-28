@@ -126,6 +126,7 @@ func Detect(projectRoot string) (Repository, error) {
 
 type pomXML struct {
 	ArtifactID string `xml:"artifactId"`
+	Parent     pomDep `xml:"parent"`
 	Modules    struct {
 		Module []string `xml:"module"`
 	} `xml:"modules"`
@@ -135,7 +136,8 @@ type pomXML struct {
 	Dependencies struct {
 		Dependency []pomDep `xml:"dependency"`
 	} `xml:"dependencies"`
-	Build struct {
+	Managed []pomDep `xml:"dependencyManagement>dependencies>dependency"`
+	Build   struct {
 		SourceDirectory     string `xml:"sourceDirectory"`
 		TestSourceDirectory string `xml:"testSourceDirectory"`
 	} `xml:"build"`
@@ -155,8 +157,9 @@ type pomDep struct {
 func detectMaven(repoRoot, dir, rel string) (Stack, []string) {
 	pom := parsePom(filepath.Join(dir, "pom.xml"))
 	frameworks := map[string]bool{}
+	props := map[string]string{} // modules inherit the properties of the poms above them
 	release := extractJavaReleaseFromPom(pom)
-	addPomFrameworks(pom, frameworks)
+	addPomFrameworks(pom, props, frameworks)
 
 	var modules []Module
 	var subDirs []string
@@ -173,7 +176,7 @@ func detectMaven(repoRoot, dir, rel string) (Stack, []string) {
 			}
 			subDirs = append(subDirs, modDir)
 			subPom := parsePom(filepath.Join(modDir, "pom.xml"))
-			addPomFrameworks(subPom, frameworks)
+			addPomFrameworks(subPom, props, frameworks)
 			if r := extractJavaReleaseFromPom(subPom); r > 0 && release == 0 {
 				release = r
 			}
@@ -256,11 +259,42 @@ func parseJavaVersion(raw string) int {
 	return n
 }
 
-func addPomFrameworks(p pomXML, out map[string]bool) {
+func addPomFrameworks(p pomXML, props map[string]string, out map[string]bool) {
+	for _, e := range p.Properties.Entries {
+		props[e.XMLName.Local] = strings.TrimSpace(e.Value)
+	}
+	version := func(d pomDep) string {
+		v := strings.TrimSpace(d.Version)
+		if key, ok := strings.CutPrefix(v, "${"); ok {
+			return props[strings.TrimSuffix(key, "}")]
+		}
+		return v
+	}
+	const bootGroup = "org.springframework.boot"
+	if strings.TrimSpace(p.Parent.GroupID) == bootGroup {
+		detectJavaDependencyFrameworks(bootGroup, "", version(p.Parent), out)
+	}
+	for _, d := range p.Managed { // imported BOMs only set the version of what the modules use
+		if strings.TrimSpace(d.GroupID) == bootGroup {
+			markBootGeneration(version(d), out)
+		}
+	}
 	for _, d := range p.Dependencies.Dependency {
 		g := strings.ToLower(strings.TrimSpace(d.GroupID))
 		a := strings.ToLower(strings.TrimSpace(d.ArtifactID))
-		detectJavaDependencyFrameworks(g, a, d.Version, out)
+		detectJavaDependencyFrameworks(g, a, version(d), out)
+	}
+}
+
+// markBootGeneration tells Spring Boot 3+ (jakarta.*) from Boot 1 and 2 (javax.*).
+func markBootGeneration(version string, out map[string]bool) {
+	major, _, _ := strings.Cut(strings.TrimSpace(version), ".")
+	if n, err := strconv.Atoi(major); err != nil {
+		return
+	} else if n >= 3 {
+		out["jakarta"] = true
+	} else {
+		out["spring-boot-2"] = true
 	}
 }
 
@@ -268,8 +302,8 @@ func detectJavaDependencyFrameworks(g, a, version string, out map[string]bool) {
 	if strings.Contains(g, "org.springframework.boot") || strings.Contains(a, "spring-boot") {
 		out["spring-boot"] = true
 		out["spring-framework"] = true
-		if strings.HasPrefix(strings.TrimSpace(version), "3.") || strings.HasPrefix(strings.TrimSpace(version), "4.") {
-			out["jakarta"] = true
+		if strings.Contains(g, "org.springframework.boot") {
+			markBootGeneration(version, out)
 		}
 	}
 	if strings.Contains(g, "org.springframework") {
@@ -310,7 +344,10 @@ func detectJavaDependencyFrameworks(g, a, version string, out map[string]bool) {
 // --- Java Gradle ---
 
 var (
-	gradleIncludeRe = regexp.MustCompile(`include\s*\(?\s*['"]([^'"]+)['"]`)
+	gradleCommentRe = regexp.MustCompile(`(?s:/\*.*?\*/)|(?m:(?:^|\s)//.*$)`)
+	gradleIncludeRe = regexp.MustCompile(`\binclude\b\s*\(?\s*(['"][^'"]+['"](?:\s*,\s*['"][^'"]+['"])*)`)
+	gradleQuotedRe  = regexp.MustCompile(`['"]([^'"]+)['"]`)
+	gradleBootRe    = regexp.MustCompile(`org\.springframework\.boot(?:['"]\s*\)?\s*version\s*\(?\s*['"]|:[\w.-]+:)(\d+\.)`)
 	gradleJavaVerRe = regexp.MustCompile(`(?:languageVersion\.set\s*\(\s*JavaLanguageVersion\.of\s*\(\s*|sourceCompatibility\s*=\s*(?:JavaVersion\.VERSION_)?['"]?(?:1\.)?)(\d+)`)
 )
 
@@ -329,12 +366,20 @@ func detectGradle(repoRoot, dir, rel string) (Stack, []string) {
 				}
 			}
 			scanTextFrameworks(txt, frameworks)
+			for _, m := range gradleBootRe.FindAllStringSubmatch(txt, -1) {
+				frameworks["spring-boot"] = true
+				markBootGeneration(m[1], frameworks)
+			}
 		}
 	}
 
 	for _, name := range []string{"settings.gradle.kts", "settings.gradle"} {
 		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
-			for _, m := range gradleIncludeRe.FindAllStringSubmatch(string(data), -1) {
+			var included [][]string
+			for _, m := range gradleIncludeRe.FindAllStringSubmatch(gradleCommentRe.ReplaceAllString(string(data), ""), -1) {
+				included = append(included, gradleQuotedRe.FindAllStringSubmatch(m[1], -1)...)
+			}
+			for _, m := range included {
 				sub := strings.TrimPrefix(m[1], ":")
 				sub = strings.ReplaceAll(sub, ":", string(filepath.Separator))
 				subPath := filepath.Join(dir, sub)

@@ -148,6 +148,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		cfgGuard.EnsureBaseline(event.SessionID)
 
 		cfg := config.Default()
+		var configNotices []string
 		if event.Gate != model.GatePreEdit && event.Gate != model.GateTurnStart {
 			src := config.DefaultSources(root, userHome, ioStreams.Env)
 			src.Explicit = global.ConfigPath
@@ -162,6 +163,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 			loaded, cfgErr := config.Load(src)
 			if cfgErr != nil {
 				logger.Warn("invalid configuration in hook mode; falling back to defaults", "error", cfgErr)
+				configNotices = append(configNotices, invalidConfigNotice(cfgErr, src, global.ConfigPath))
 			} else {
 				cfg = loaded.Config
 				for _, w := range loaded.Warnings {
@@ -223,6 +225,8 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 			result := eot.Run(bgCtx, event)
 			logNotes(logger.Logger, result)
 			feedback := report.RenderAgent(result, cfg.Report)
+			// Once per turn is enough: POST_EDIT would repeat it after every edit.
+			feedback.UserNotices = append(feedback.UserNotices, configNotices...)
 			return agentAdapter.Render(event.Gate, feedback)
 
 		default:
@@ -236,6 +240,29 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		}
 		return adapter.SilentResponse()
 	})
+}
+
+// invalidConfigNotice tells the user, in one line, that their settings are not being applied.
+// The error names the session's frozen copies, so they are changed back to the files to edit.
+func invalidConfigNotice(err error, src config.Sources, explicit string) string {
+	text := err.Error()
+	for path, shown := range map[string]string{
+		src.ProjectFile: config.ProjectFileName,
+		src.UserFile:    "~/" + config.UserConfigDir + "/" + config.UserFileName,
+		src.Explicit:    explicit,
+	} {
+		if path != "" && shown != "" {
+			text = strings.ReplaceAll(text, path, shown)
+		}
+	}
+	var parts []string
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- ")); line != "" && line != "invalid configuration:" {
+			parts = append(parts, line)
+		}
+	}
+	return "AgentOmniGuard is ignoring your configuration and using its defaults, because it is invalid: " +
+		strings.Join(parts, "; ") + ". Fix it and start a new session."
 }
 
 // logNotes keeps a trace of skipped checks, which the agent-facing report does not show.

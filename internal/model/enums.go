@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -101,6 +102,25 @@ func (s Severity) String() string {
 	default:
 		return fmt.Sprintf("Severity(%d)", int(s))
 	}
+}
+
+// MarshalJSON writes the name, so that a report reader does not need the internal order.
+func (s Severity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.String())
+}
+
+// UnmarshalJSON reads the name, or the number that earlier versions wrote.
+func (s *Severity) UnmarshalJSON(data []byte) error {
+	var name string
+	if json.Unmarshal(data, &name) != nil {
+		return json.Unmarshal(data, (*int)(s))
+	}
+	parsed, ok := ParseSeverity(name)
+	if !ok {
+		return fmt.Errorf("unknown severity %q", name)
+	}
+	*s = parsed
+	return nil
 }
 
 // ParseSeverity parses BLOCKER|CRITICAL|MAJOR|INFO case-insensitively.

@@ -73,7 +73,7 @@ A single repository may contain multiple language stacks simultaneously (e.g. `b
   - C-style (`//`): `// agentomniguard:ignore AOG-XXX-nnn -- <reason>` (also accepts `// aog:ignore ...`)
   - Hash (`#`, Python/YAML/TOML): `# agentomniguard:ignore AOG-XXX-nnn -- <reason>`
   - HTML/Angular templates: `<!-- agentomniguard:ignore AOG-XXX-nnn -- <reason> -->`
-  - Missing reason → `AOG-SUP-001`; disallowed agent-added suppression → `AOG-SUP-002`; config/hook tampering → `AOG-SUP-003`.
+  - Missing reason → `AOG-SUP-001`, and the suppression has no effect; disallowed agent-added suppression → `AOG-SUP-002`; config/hook tampering → `AOG-SUP-003`.
 
 ---
 

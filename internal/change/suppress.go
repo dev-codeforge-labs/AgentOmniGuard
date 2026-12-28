@@ -173,6 +173,7 @@ func SuppressSingleSide(findings []model.Finding, markers []SuppressionMarker) [
 // EvaluateSuppressions identifies newly added markers (current - baseline by identity),
 // enforces AOG-SUP-001 (missing reason) and AOG-SUP-002 (agent-added when disallowed),
 // and returns the active markers to apply on current along with audit records and findings.
+// A new marker that breaks either rule is not active: the finding it covers stays reported.
 func EvaluateSuppressions(
 	relPath string,
 	currentMarkers []SuppressionMarker,
@@ -250,10 +251,10 @@ func EvaluateSuppressions(
 			})
 			continue
 		}
-		// Allowed: still suppresses, but missing reason produces AOG-SUP-001.
-		activeCurrent = append(activeCurrent, m)
-		if strings.TrimSpace(m.Reason) == "" {
-			msg := fmt.Sprintf("Suppression for %s has no reason.", m.RuleID)
+		if strings.TrimSpace(m.Reason) != "" {
+			activeCurrent = append(activeCurrent, m)
+		} else {
+			msg := fmt.Sprintf("Suppression for %s has no reason, so it has no effect.", m.RuleID)
 			supFindings = append(supFindings, model.Finding{
 				RuleID:      RuleSuppressionNoReason,
 				Title:       "Suppression without reason",

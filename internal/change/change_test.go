@@ -165,9 +165,9 @@ func TestSuppressionsMultiSyntaxAndAudit(t *testing.T) {
 		t.Errorf("marker[3] = %+v", markers[3])
 	}
 
-	// Evaluate with allowAgentAdded=true: missing reason on marker[1] triggers AOG-SUP-001
+	// Evaluate with allowAgentAdded=true: missing reason on marker[1] triggers AOG-SUP-001 and leaves it inactive
 	active, newSups, supFindings := EvaluateSuppressions("test.py", markers, nil, true, LineRanges{})
-	if len(active) != 4 || len(newSups) != 4 || len(supFindings) != 1 || supFindings[0].RuleID != RuleSuppressionNoReason {
+	if len(active) != 3 || len(newSups) != 4 || len(supFindings) != 1 || supFindings[0].RuleID != RuleSuppressionNoReason {
 		t.Fatalf("allow=true: active=%d new=%d findings=%+v", len(active), len(newSups), supFindings)
 	}
 
@@ -399,5 +399,33 @@ func TestGitClientInSubfolderOfRepository(t *testing.T) {
 	rootDirty, err := NewGitClient(proc.NewRunner(), repo, 5*time.Second).DirtyFiles(context.Background())
 	if err != nil || len(rootDirty) != 3 {
 		t.Errorf("DirtyFiles at the root = %q, %v; want 3 files", rootDirty, err)
+	}
+}
+
+func TestSuppressionWithoutReasonHasNoEffect(t *testing.T) {
+	paths := state.NewPaths(t.TempDir())
+	cfg := config.Default()
+	rules := func(baseline, current string) string {
+		t.Helper()
+		res, err := AnalyzeScoped(paths, &cfg, &stubAnalyzer{}, "a.py", baseline, current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, f := range res.Findings {
+			ids = append(ids, f.RuleID)
+		}
+		return strings.Join(ids, ",")
+	}
+	const silent = "# aog:ignore AOG-SEC-001\nBAD_CALL()\n"
+	if got := rules("x = 1\n", silent); got != "AOG-SEC-001,AOG-SUP-001" {
+		t.Errorf("without a reason: %q", got)
+	}
+	if got := rules("x = 1\n", "# aog:ignore AOG-SEC-001 -- fixed input\nBAD_CALL()\n"); got != "" {
+		t.Errorf("with a reason: %q", got)
+	}
+	// One that was already there is not the session's doing.
+	if got := rules(silent, silent+"y = 2\n"); got != "" {
+		t.Errorf("suppression from before the session: %q", got)
 	}
 }

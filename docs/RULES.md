@@ -14,10 +14,10 @@ Run `agentomniguard rules` (or `agentomniguard rules --lang <stack>`) to view th
 | **Test Integrity** | `AOG-TST-001` – `AOG-TST-014` | Removed test methods, disabled/skipped/focused tests (`@Disabled`, `t.Skip`, `[Ignore]`, `@pytest.mark.skip`, `#[ignore]`, `it.skip`/`it.only`/`xit`/`fit`), removed assertions, weakened assertions, trivial assertions (`assert True`, `assert!(true)`, `expect(x).toBe(x)`), emptied test bodies, swallowed assertion errors, deleted test files, build config skipping tests (`skipTests`, `<IsTestProject>false`, `--ignore=tests`, `test = false`, no-op `"test"` script), mocking class under test. |
 | **DB Migrations** | `AOG-DB-001` – `AOG-DB-003` | Applied migration modified (`BLOCKER`), applied migration deleted or renamed (`BLOCKER`), duplicate migration version (`CRITICAL`). Covers **Flyway**, **Liquibase**, **Goose**, **golang-migrate**, **EF Core Migrations**, **Alembic**, and **Django Migrations**. |
 | **Configuration** | `AOG-CFG-001` – `AOG-CFG-003` | Secrets in config files (`application*.yml`, `.env`, `appsettings*.json`), missing required config keys, hard-coded localhost/internal hosts and DSNs. |
-| **Dependencies** | `AOG-DEP-001` – `AOG-DEP-005` | New dependency added (`INFO`), known OSV vulnerability (`CRITICAL`/`MAJOR` by CVSS v3.1), unresolved/hallucinated artifact (`BLOCKER`), unpinned/snapshot/wildcard version, dependency downgrade. |
+| **Dependencies** | `AOG-DEP-001` – `AOG-DEP-005` | New dependency added (`INFO`), known OSV vulnerability (`CRITICAL`/`MAJOR` by CVSS v3.1), unresolved/hallucinated artifact (`BLOCKER`), unpinned version (snapshot, wildcard, or a range such as `^1.2.3` without a lockfile), dependency downgrade. |
 | **API Compatibility** | `AOG-API-001` – `AOG-API-004` | Public/exported API signature changed, HTTP endpoint removed, new required request parameter, JSON response field renamed or removed. |
 | **AI Debris** | `AOG-AI-001` – `AOG-AI-006` | Debug console output (`System.out`, `fmt.Print`, `Console.WriteLine`, `print`, `println!`/`dbg!`, `console.log`), `printStackTrace`, unimplemented stubs (`NotImplementedError`, `NotImplementedException`, `todo!()`, `TODO implement`), commented-out code, placeholder literals (`your-api-key`, `example.com`). |
-| **Architecture / Suppressions / Syntax** | `AOG-ARCH-001`, `AOG-SUP-001..002`, `AOG-SYN-001` | Forbidden package/layer dependencies, suppressions without a reason, syntax errors (`BLOCKER`). |
+| **Architecture / Suppressions / Syntax** | `AOG-ARCH-001`, `AOG-SUP-001` – `AOG-SUP-003`, `AOG-SYN-001` | Forbidden package/layer dependencies, suppressions without a reason (they have no effect), disallowed agent-added suppressions (`BLOCKER`), changes to AgentOmniGuard's own configuration or hooks (`BLOCKER`), syntax errors (`BLOCKER`). |
 | **Build & Test Failures** | `AOG-COMP-001`, `AOG-TEST-001` | Real compiler/type-checker errors and failing unit tests at `END_OF_TURN` (`BLOCKER`). |
 
 ## Stack-Specific Rules
@@ -29,8 +29,8 @@ Queries inside loops (N+1), `@Transactional` self-invocation/checked-exception/v
 - `AOG-GO-001`: Ignored error return (`_ = ...` or unchecked `Close`/`Write`/`Exec`/`Query`/`Run`).
 - `AOG-GO-002`: `defer` inside a loop (defers pile up until function return).
 - `AOG-GO-003`: `http.Get`/`http.DefaultClient`/`http.Server` without timeouts.
-- `AOG-GO-004`: `context.Background()` / `context.TODO()` inside an HTTP/gRPC handler that already has a request context.
-- `AOG-GO-005`: Goroutine spawned without cancellation, `WaitGroup`, or synchronization.
+- `AOG-GO-004`: Mutex `Lock()` / `RLock()` without the matching unlock in the same function.
+- `AOG-GO-005`: `context.Background()` / `context.TODO()` inside an HTTP handler that already has a request context.
 - `AOG-GO-006`: `http.Response.Body` or `sql.Rows` not closed (`defer resp.Body.Close()`).
 
 ### C# / .NET (`AOG-CS-001` – `AOG-CS-007`)

@@ -65,7 +65,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 		}
 		baseDeps := ParsePythonDependencies(rel, []byte(req.Baselines[rel]))
 		curDeps := ParsePythonDependencies(rel, curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, curDeps)
+		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
 		findings = append(findings, diffF...)
 		if osvEnabled && len(changed) > 0 && client != nil {
 			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
@@ -227,6 +227,7 @@ func ParsePyprojectToml(data []byte) []deps.Dependency {
 					Ecosystem: deps.EcosystemPyPI,
 					Name:      normalizePyPIName(m[1]),
 					Version:   normalizePoetryVersion(m[2]),
+					Range:     poetryRange(m[2]),
 					Line:      lineNo,
 				})
 			} else if m := rePoetryInline.FindStringSubmatch(raw); m != nil {
@@ -234,6 +235,7 @@ func ParsePyprojectToml(data []byte) []deps.Dependency {
 					Ecosystem: deps.EcosystemPyPI,
 					Name:      normalizePyPIName(m[1]),
 					Version:   normalizePoetryVersion(m[2]),
+					Range:     poetryRange(m[2]),
 					Line:      lineNo,
 				})
 			}
@@ -258,7 +260,7 @@ func parsePEP508Spec(spec string, line int) (deps.Dependency, bool) {
 	name := normalizePyPIName(m[1])
 	rest := strings.TrimSpace(m[2])
 	ver := ""
-	if em := reExactEq.FindStringSubmatch(rest); em != nil {
+	if em := reExactEq.FindStringSubmatch(rest); em != nil && !strings.ContainsAny(rest, "*,") {
 		ver = em[1]
 	} else if rest != "" {
 		if rm := reRangeSpec.FindStringSubmatch(rest); rm != nil {
@@ -282,8 +284,17 @@ func normalizePyPIName(name string) string {
 
 func normalizePoetryVersion(v string) string {
 	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "==")
-	return strings.TrimSpace(v)
+	for _, op := range []string{"==", "^", "~="} {
+		v = strings.TrimPrefix(v, op)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(v, "~"))
+}
+
+func poetryRange(v string) string {
+	if deps.IsRange(v) {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 // --- Optional Ruff JSON parser ---

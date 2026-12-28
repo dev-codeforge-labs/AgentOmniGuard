@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -120,7 +121,7 @@ func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, cha
 		return lang.BuildOutcome{CompileOK: true}, nil
 	}
 
-	findings := ParseJavacOutput(res.Output, stack.AbsRoot, "maven")
+	findings := ParseJavacOutput(res.Output, stack.AbsRoot, stack.RelRoot, "maven")
 	findings = append(findings, ParseUnresolvedDependencies(res.Output, stack.RelRoot, "pom.xml")...)
 	if len(findings) == 0 {
 		findings = append(findings, model.Finding{
@@ -163,7 +164,7 @@ func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, ch
 		return lang.BuildOutcome{CompileOK: true}, nil
 	}
 
-	findings := ParseJavacOutput(res.Output, stack.AbsRoot, "gradle")
+	findings := ParseJavacOutput(res.Output, stack.AbsRoot, stack.RelRoot, "gradle")
 	findings = append(findings, ParseUnresolvedDependencies(res.Output, stack.RelRoot, "build.gradle")...)
 	if len(findings) == 0 {
 		findings = append(findings, model.Finding{
@@ -440,7 +441,7 @@ var (
 
 // ParseJavacOutput extracts multi-line compiler errors from Maven or Gradle output,
 // including UTF-8 BOM diagnostics.
-func ParseJavacOutput(output, stackAbsRoot, engine string) []model.Finding {
+func ParseJavacOutput(output, stackAbsRoot, stackRelRoot, engine string) []model.Finding {
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
@@ -450,12 +451,12 @@ func ParseJavacOutput(output, stackAbsRoot, engine string) []model.Finding {
 		if m := reMavenJavac.FindStringSubmatch(line); m != nil {
 			ln, _ := strconv.Atoi(m[2])
 			col, _ := strconv.Atoi(m[3])
-			findings = append(findings, makeCompileFinding(m[1], ln, col, strings.TrimSpace(m[4]), stackAbsRoot, engine))
+			findings = append(findings, makeCompileFinding(m[1], ln, col, strings.TrimSpace(m[4]), stackAbsRoot, stackRelRoot, engine))
 			continue
 		}
 		if m := reGradleJavac.FindStringSubmatch(line); m != nil {
 			ln, _ := strconv.Atoi(m[2])
-			findings = append(findings, makeCompileFinding(m[1], ln, 0, strings.TrimSpace(m[3]), stackAbsRoot, engine))
+			findings = append(findings, makeCompileFinding(m[1], ln, 0, strings.TrimSpace(m[3]), stackAbsRoot, stackRelRoot, engine))
 			continue
 		}
 		// Attach multi-line symbol/location context to the previous compiler finding.
@@ -470,8 +471,8 @@ func ParseJavacOutput(output, stackAbsRoot, engine string) []model.Finding {
 	return findings
 }
 
-func makeCompileFinding(rawPath string, line, col int, msg, stackAbsRoot, engine string) model.Finding {
-	rel := normalizeReportedPath(rawPath, stackAbsRoot)
+func makeCompileFinding(rawPath string, line, col int, msg, stackAbsRoot, stackRelRoot, engine string) model.Finding {
+	rel := normalizeReportedPath(rawPath, stackAbsRoot, stackRelRoot)
 	fix := "Fix the Java compilation error at the reported location."
 	if strings.Contains(msg, `\ufeff`) || strings.Contains(msg, `'\ufeff'`) || strings.Contains(msg, "illegal character: '\\ufeff'") {
 		fix = "Save the file as UTF-8 without a Byte Order Mark (BOM); javac rejects UTF-8 BOM."
@@ -566,11 +567,18 @@ func summarizeBuildFailure(output string) string {
 	return strings.Join(picked, " | ")
 }
 
-func normalizeReportedPath(rawPath, stackAbsRoot string) string {
+// reMavenDrive matches the paths Maven prints on Windows: "/C:/repo/src/Foo.java".
+var reMavenDrive = regexp.MustCompile(`^/[A-Za-z]:[/\\]`)
+
+// normalizeReportedPath makes a path printed by the build tool relative to the project root.
+func normalizeReportedPath(rawPath, stackAbsRoot, stackRelRoot string) string {
 	p := strings.TrimSpace(rawPath)
+	if reMavenDrive.MatchString(p) {
+		p = p[1:]
+	}
 	if stackAbsRoot != "" {
 		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return filepath.ToSlash(rel)
+			return relOrDefault(stackRelRoot, filepath.ToSlash(rel))
 		}
 	}
 	return filepath.ToSlash(p)
@@ -639,9 +647,25 @@ func ParseJUnitReports(stackAbsRoot, stackRelRoot string, since time.Time) []mod
 		if err != nil {
 			continue
 		}
-		out = append(out, ParseJUnitXML(data, stackRelRoot)...)
+		out = append(out, ParseJUnitXML(data, relOrDefault(stackRelRoot, reportModule(stackAbsRoot, xf)))...)
 	}
 	return out
+}
+
+// reportModule returns the module, relative to the stack, whose build wrote the report:
+// <module>/target/surefire-reports/TEST-*.xml or <module>/build/test-results/<task>/TEST-*.xml.
+func reportModule(stackAbsRoot, reportFile string) string {
+	rel, err := filepath.Rel(stackAbsRoot, reportFile)
+	if err != nil {
+		return "."
+	}
+	rel = filepath.ToSlash(rel)
+	for _, marker := range []string{"/surefire-reports/", "/test-results/"} {
+		if buildDir, _, ok := strings.Cut(rel, marker); ok {
+			return path.Dir(buildDir)
+		}
+	}
+	return "."
 }
 
 var reExpectedActual = regexp.MustCompile(`(?s)expected:\s*<([^>]*)>\s*but was:\s*<([^>]*)>`)
