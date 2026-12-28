@@ -2,11 +2,13 @@ package report
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 const (
@@ -28,11 +30,37 @@ build pass. If a test is genuinely wrong, restore it and explain why in your rep
 	maxSolutionChars = 8000
 )
 
+// maxUnverifiedShown keeps the notice short; the log and the report name everything.
+const maxUnverifiedShown = 4
+
+// UnverifiedNotice tells the user, in one line, what a gate could not check. Without it, a missing
+// tool or an exhausted budget would look the same as code that passed every check.
+func UnverifiedNotice(items []string) string {
+	var clean []string
+	for _, item := range items {
+		item = strings.TrimSuffix(strings.Join(strings.Fields(item), " "), ".")
+		if item != "" && !slices.Contains(clean, item) {
+			clean = append(clean, item)
+		}
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	more := ""
+	if extra := len(clean) - maxUnverifiedShown; extra > 0 {
+		clean, more = clean[:maxUnverifiedShown], fmt.Sprintf("; and %d more (see .agentomniguard/logs)", extra)
+	}
+	return "AgentOmniGuard did not verify everything: " + strings.Join(clean, "; ") + more + "."
+}
+
 // RenderAgent turns a GateResult into channel-agnostic AgentFeedback following
 // the budgeted ranking algorithm (blocking is never dropped for advisory; header
 // counts reflect deduplicated totals before presentation collapsing).
 func RenderAgent(result model.GateResult, cfg config.ReportConfig) model.AgentFeedback {
 	notices := suppressionNotices(result.NewSuppressions)
+	if text := UnverifiedNotice(result.Unverified); text != "" {
+		notices = append(notices, text)
+	}
 
 	if result.Verdict == model.VerdictPass {
 		if strings.TrimSpace(result.Solution) != "" {
@@ -118,7 +146,7 @@ func RenderAgent(result model.GateResult, cfg config.ReportConfig) model.AgentFe
 		}
 		ref := "See the full report for details."
 		if result.FullReportPath != "" {
-			ref = "Full report: " + slashPath(result.FullReportPath)
+			ref = "Full report: " + relpath.Slash(result.FullReportPath)
 		}
 		fmt.Fprintf(&sb, "\n\n(+%d advisory finding%s omitted. %s)", omitted, plural, ref)
 	}
@@ -149,13 +177,13 @@ func RenderAgent(result model.GateResult, cfg config.ReportConfig) model.AgentFe
 
 func renderEntry(index int, f model.Finding) string {
 	if f.Detail != nil && f.Detail[DetailSummary] == "true" {
-		return fmt.Sprintf("%d. [%s] %s: %s", index, f.RuleID, slashPath(f.File), f.Message)
+		return fmt.Sprintf("%d. [%s] %s: %s", index, f.RuleID, relpath.Slash(f.File), f.Message)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%d. [%s %s]", index, f.RuleID, f.Title)
 	if f.File != "" {
 		sb.WriteByte(' ')
-		sb.WriteString(slashPath(f.File))
+		sb.WriteString(relpath.Slash(f.File))
 		if f.Line > 0 {
 			sb.WriteByte(':')
 			sb.WriteString(strconv.Itoa(f.Line))
@@ -203,7 +231,7 @@ func buildHaltMessage(result model.GateResult, ascii bool) string {
 		parts := []string{fmt.Sprintf("AgentOmniGuard halted the session after %d blocked attempt(s) (%s).",
 			result.Escalation.Attempts, result.Escalation.Detector)}
 		if result.Escalation.HandoffPath != "" {
-			parts = append(parts, "Handoff: "+slashPath(result.Escalation.HandoffPath))
+			parts = append(parts, "Handoff: "+relpath.Slash(result.Escalation.HandoffPath))
 		}
 		msg = strings.Join(parts, " ")
 	}
@@ -220,7 +248,7 @@ func suppressionNotices(suppressions []model.Suppression) []string {
 	out := make([]string, 0, len(suppressions))
 	for _, s := range suppressions {
 		out = append(out, fmt.Sprintf("New suppression added this session: %s at %s:%d",
-			s.RuleID, slashPath(s.File), s.Line))
+			s.RuleID, relpath.Slash(s.File), s.Line))
 	}
 	return out
 }
@@ -229,12 +257,12 @@ func uniqueFileCount(a, b []model.Finding) int {
 	seen := make(map[string]bool)
 	for _, f := range a {
 		if f.File != "" {
-			seen[slashPath(f.File)] = true
+			seen[relpath.Slash(f.File)] = true
 		}
 	}
 	for _, f := range b {
 		if f.File != "" {
-			seen[slashPath(f.File)] = true
+			seen[relpath.Slash(f.File)] = true
 		}
 	}
 	return len(seen)

@@ -7,13 +7,14 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 const (
-	RuleSuppressionNoReason     = "AOG-SUP-001"
-	RuleSuppressionAgentAdded   = "AOG-SUP-002"
-	SuppressionKindLine         = "line"
-	SuppressionKindElement      = "element"
+	RuleSuppressionNoReason   = "AOG-SUP-001"
+	RuleSuppressionAgentAdded = "AOG-SUP-002"
+	SuppressionKindLine       = "line"
+	SuppressionKindElement    = "element"
 )
 
 // SuppressionMarker is an inline suppression parsed from source text.
@@ -229,7 +230,7 @@ func EvaluateSuppressions(
 		}
 		newSuppressions = append(newSuppressions, model.Suppression{
 			RuleID: m.RuleID,
-			File:   slashPath(relPath),
+			File:   relpath.Slash(relPath),
 			Line:   m.MarkerLine,
 			Kind:   m.Kind,
 			Reason: m.Reason,
@@ -243,7 +244,7 @@ func EvaluateSuppressions(
 				Category:    model.CategorySuppression,
 				Severity:    model.SeverityBlocker,
 				Engine:      "diff",
-				File:        slashPath(relPath),
+				File:        relpath.Slash(relPath),
 				Line:        m.MarkerLine,
 				Message:     msg,
 				Remediation: "Remove the suppression and fix the underlying finding. If it is a genuine false positive, stop and explain it to the user.",
@@ -261,7 +262,7 @@ func EvaluateSuppressions(
 				Category:    model.CategorySuppression,
 				Severity:    model.SeverityMajor,
 				Engine:      "ast",
-				File:        slashPath(relPath),
+				File:        relpath.Slash(relPath),
 				Line:        m.MarkerLine,
 				Message:     msg,
 				Remediation: `Add "-- <reason>" explaining why this finding is a genuine false positive.`,

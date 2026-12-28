@@ -3,13 +3,13 @@ package report
 import (
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 const (
@@ -32,7 +32,7 @@ func SortByRank(findings []model.Finding) {
 		if pa, pb := a.Category.Priority(), b.Category.Priority(); pa != pb {
 			return pa < pb
 		}
-		fa, fb := slashPath(a.File), slashPath(b.File)
+		fa, fb := relpath.Slash(a.File), relpath.Slash(b.File)
 		if fa != fb {
 			return fa < fb
 		}
@@ -172,7 +172,7 @@ func alsoAtLines(findings []model.Finding, indices []int, keep model.Finding) st
 	for _, i := range indices {
 		f := findings[i]
 		if f.Engine == keep.Engine && f.Line > 0 && f.Line != keep.Line &&
-			slashPath(f.File) == slashPath(keep.File) && !slices.Contains(lines, f.Line) {
+			relpath.Slash(f.File) == relpath.Slash(keep.File) && !slices.Contains(lines, f.Line) {
 			lines = append(lines, f.Line)
 		}
 	}
@@ -202,7 +202,7 @@ func sameSpot(a, b model.Finding, distance int) bool {
 	if a.Engine == b.Engine || a.Line <= 0 || b.Line <= 0 {
 		return false
 	}
-	if a.File == "" || slashPath(a.File) != slashPath(b.File) {
+	if a.File == "" || relpath.Slash(a.File) != relpath.Slash(b.File) {
 		return false
 	}
 	if a.Category != b.Category {
@@ -241,7 +241,7 @@ func dropBOMEchoes(findings []model.Finding) []model.Finding {
 	withBOM := make(map[string]bool)
 	for _, f := range findings {
 		if isBOMError(f) && f.File != "" {
-			withBOM[slashPath(f.File)] = true
+			withBOM[relpath.Slash(f.File)] = true
 		}
 	}
 	if len(withBOM) == 0 {
@@ -249,7 +249,7 @@ func dropBOMEchoes(findings []model.Finding) []model.Finding {
 	}
 	out := make([]model.Finding, 0, len(findings))
 	for _, f := range findings {
-		if isCompileFinding(f) && f.File != "" && withBOM[slashPath(f.File)] && f.Line <= 1 && !isBOMError(f) {
+		if isCompileFinding(f) && f.File != "" && withBOM[relpath.Slash(f.File)] && f.Line <= 1 && !isBOMError(f) {
 			continue
 		}
 		out = append(out, f)
@@ -272,7 +272,7 @@ func collapseSymbolCascades(findings []model.Finding) []model.Finding {
 			extras = append(extras, 0)
 			continue
 		}
-		key := slashPath(f.File) + "\x00" + sym
+		key := relpath.Slash(f.File) + "\x00" + sym
 		if idx, exists := indexByKey[key]; exists {
 			extras[idx]++
 		} else {
@@ -296,13 +296,13 @@ func capCompileErrorsPerFile(findings []model.Finding) []model.Finding {
 	counts := make(map[string]int)
 	for _, f := range findings {
 		if isCompileFinding(f) && f.File != "" {
-			counts[slashPath(f.File)]++
+			counts[relpath.Slash(f.File)]++
 		}
 	}
 	out := make([]model.Finding, 0, len(findings))
 	kept := make(map[string]int)
 	for _, f := range findings {
-		file := slashPath(f.File)
+		file := relpath.Slash(f.File)
 		if !isCompileFinding(f) || file == "" || counts[file] <= perFileCompileThreshold {
 			out = append(out, f)
 			continue
@@ -332,11 +332,4 @@ func cloneDetail(src map[string]string) map[string]string {
 	dst := make(map[string]string, len(src)+1)
 	maps.Copy(dst, src)
 	return dst
-}
-
-func slashPath(p string) string {
-	if p == "" {
-		return ""
-	}
-	return strings.ReplaceAll(filepath.ToSlash(p), `\`, "/")
 }

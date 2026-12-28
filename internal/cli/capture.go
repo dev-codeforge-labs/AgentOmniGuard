@@ -7,16 +7,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/adapter"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
 )
-
-var secretEnvNameRe = regexp.MustCompile(`(?i)(token|secret|key|password|passwd|auth|credential)`)
 
 type captureMeta struct {
 	CapturedAt string            `json:"capturedAt"`
@@ -114,7 +112,7 @@ func filterAgentEnv(env map[string]string) map[string]string {
 			!strings.HasPrefix(upper, "AGENTOMNIGUARD_") {
 			continue
 		}
-		if secretEnvNameRe.MatchString(k) {
+		if secrets.MayHoldSecret(k) {
 			out[k] = "<redacted>"
 		} else {
 			out[k] = env[k]

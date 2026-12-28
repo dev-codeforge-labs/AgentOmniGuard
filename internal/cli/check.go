@@ -17,6 +17,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/report"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
@@ -106,7 +107,7 @@ func runCheck(global GlobalOptions, args []string, ioStreams IO) int {
 			})
 		}
 		start := time.Now()
-		fnd, sups, notes := gate.RunFastPipeline(ctx, paths, &cfg, repo, lang.Default(), files)
+		fnd, sups, unverified := gate.RunFastPipeline(ctx, paths, &cfg, repo, lang.Default(), files)
 		blocking, advisory := gate.PartitionPostEdit(fnd, &cfg)
 		verdict := gate.DecideVerdict(model.GatePostEdit, blocking, advisory, nil, &cfg)
 		result = model.GateResult{
@@ -114,16 +115,16 @@ func runCheck(global GlobalOptions, args []string, ioStreams IO) int {
 			Verdict:         verdict,
 			Blocking:        blocking,
 			Advisory:        advisory,
-			Notes:           notes,
+			Unverified:      unverified,
 			NewSuppressions: sups,
 			Elapsed:         time.Since(start),
 		}
 	}
 
-	result.Notes = append(scope.notes, result.Notes...)
+	result.Unverified = append(scope.unverified, result.Unverified...)
 	if fmtLow == "sarif" { // the format has no place for them
-		for _, n := range result.Notes {
-			fmt.Fprintf(ioStreams.Stderr, "Note: %s\n", n)
+		for _, n := range result.Unverified {
+			fmt.Fprintf(ioStreams.Stderr, "Not verified: %s\n", n)
 		}
 	}
 
@@ -153,8 +154,8 @@ func runCheck(global GlobalOptions, args []string, ioStreams IO) int {
 
 // checkScope lists the files a manual check judges and what the user must know about the rest.
 type checkScope struct {
-	files []string // project-relative, forward slashes
-	notes []string
+	files      []string // project-relative, forward slashes
+	unverified []string
 }
 
 // manualScope resolves what to check: the named files and folders, or every uncommitted change.
@@ -175,7 +176,7 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 		}
 		scope.files = checkableFiles(root, dirty, "", exclude)
 		if len(scope.files) == 0 {
-			scope.notes = append(scope.notes, "Nothing to check: no uncommitted changes in supported files.")
+			scope.unverified = append(scope.unverified, "Nothing to check: no uncommitted changes in supported files.")
 		}
 		return scope, ExitOK
 	}
@@ -195,7 +196,7 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 			abs = filepath.Join(root, arg)
 		}
 		rel, err := filepath.Rel(root, abs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if err != nil || relpath.Escapes(rel) {
 			fmt.Fprintf(stderr, "%s is outside the project (%s).\n", arg, root)
 			return scope, ExitUsage
 		}
@@ -209,14 +210,14 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 			}
 			found := checkableFiles(root, inDir, rel, exclude)
 			if len(found) == 0 {
-				scope.notes = append(scope.notes, fmt.Sprintf("Nothing to check in %s: no %s.", rel, what))
+				scope.unverified = append(scope.unverified, fmt.Sprintf("Nothing to check in %s: no %s.", rel, what))
 			}
 			add(found...)
 		case statErr != nil && !isInHEAD(ctx, gitClient, rel):
 			fmt.Fprintf(stderr, "%s does not exist.\n", arg)
 			return scope, ExitUsage
 		case len(checkableFiles(root, []string{rel}, "", exclude)) == 0:
-			scope.notes = append(scope.notes, fmt.Sprintf("Not checked: %s (unsupported file type or excluded by the configuration).", rel))
+			scope.unverified = append(scope.unverified, fmt.Sprintf("%s (unsupported file type or excluded by the configuration).", rel))
 		default:
 			add(rel)
 		}
@@ -277,13 +278,17 @@ func formatManualReport(result model.GateResult, reportCfg config.ReportConfig, 
 		fb := report.RenderAgent(result, reportCfg)
 		text := fb.Report
 		if fb.Verdict == model.VerdictPass && text == "" {
-			text = fmt.Sprintf("AGENTOMNIGUARD PASS - 0 blocking, 0 advisory - %s - %d file(s) checked", result.Gate, checked)
+			headline := "PASS"
+			if len(result.Unverified) > 0 {
+				headline = "PASS, NOT FULLY VERIFIED"
+			}
+			text = fmt.Sprintf("AGENTOMNIGUARD %s - 0 blocking, 0 advisory - %s - %d file(s) checked", headline, result.Gate, checked)
 			if checked == 0 {
-				text = fmt.Sprintf("AGENTOMNIGUARD PASS - nothing was checked - %s", result.Gate)
+				text = fmt.Sprintf("AGENTOMNIGUARD NOT VERIFIED - nothing was checked - %s", result.Gate)
 			}
 		}
-		if len(result.Notes) > 0 {
-			text += "\n\nNotes:\n- " + strings.Join(result.Notes, "\n- ")
+		if len(result.Unverified) > 0 {
+			text += "\n\nNot verified:\n- " + strings.Join(result.Unverified, "\n- ")
 		}
 		return text + "\n", nil
 	}

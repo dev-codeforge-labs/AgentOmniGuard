@@ -11,6 +11,21 @@ env:
   AOG_BUILD_TAGS: "grammar_subset,grammar_subset_java,grammar_subset_c_sharp,grammar_subset_python,grammar_subset_rust,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_javascript,grammar_subset_angular,grammar_subset_html,grammar_subset_sql"
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt
+        run: |
+          files="$(gofmt -l cmd internal)"
+          if [ -n "$files" ]; then echo "Run gofmt on:"; echo "$files"; exit 1; fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+
   test:
     strategy:
       fail-fast: false
@@ -23,6 +38,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: go vet
+        run: go vet -tags "$AOG_BUILD_TAGS" ./...
+        shell: bash
       - name: Run unit and E2E test suite
         run: go test -count=1 -tags "$AOG_BUILD_TAGS" ./...
         shell: bash
@@ -35,8 +53,66 @@ jobs:
           ./"$BIN" --version
           ./"$BIN" rules | wc -l
 
+  # The end-of-turn gate against the real compilers and test runners of every language.
+  toolchains:
+    runs-on: ubuntu-latest
+    env:
+      AOG_REQUIRE_TOOLS: "1"
+      AOG_NODE_MODULES: ${{ github.workspace }}/../aog-node/node_modules
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pytest, TypeScript and Vitest
+        run: |
+          python3 -m pip install pytest
+          npm install --prefix "$GITHUB_WORKSPACE/../aog-node" typescript@5.9.3 vitest@3.2.4
+      - name: Compile and test one project per language
+        run: go test -count=1 -v -tags "$AOG_BUILD_TAGS" ./internal/e2e
+
+  # Every analyzer over code that people really write: no panics, no timeouts, and no findings in
+  # files that did not change. The commits are pinned so that a failure always comes from our side.
+  corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fetch the code
+        run: |
+          fetch() {
+            git init -q "$RUNNER_TEMP/corpus/$1"
+            git -C "$RUNNER_TEMP/corpus/$1" fetch -q --depth 1 "https://github.com/$2" "$3"
+            git -C "$RUNNER_TEMP/corpus/$1" checkout -q FETCH_HEAD
+          }
+          fetch java    google/gson                                  f8ad5148025eb0ee7176353d523d7714761070f7 # 2.15.0
+          fetch csharp  FluentValidation/FluentValidation            b9a6d6793e0b0b4cc49ec346e679263ddffd2e78 # 12.2.0
+          fetch python  pallets/click                                57292a92a56908efe3fd1e5bfaaea4a658181aa8 # 8.5.1
+          fetch rust    BurntSushi/ripgrep                           6ec72defacfb042f203ca0b4bf2513a0a5505a7e # 15.2.0
+          fetch ts      colinhacks/zod                               b500a2ee95134f81d74da7911d7378dd2853d042 # 4.6.7
+          fetch angular gothinkster/angular-realworld-example-app    a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c # build 56
+      - name: Run every analyzer
+        run: AOG_CORPUS="$(go env GOROOT)/src:$RUNNER_TEMP/corpus" go test -count=1 -v -timeout 20m -tags "$AOG_BUILD_TAGS" ./internal/corpus
+
   cross-build:
-    needs: test
+    needs: [lint, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

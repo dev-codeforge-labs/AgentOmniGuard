@@ -108,7 +108,7 @@ func TestDotnetTestsLiveInAnotherProject(t *testing.T) {
 				blocking = append(blocking, fmt.Sprintf("%s:%d", f.File, f.Line))
 			}
 			if got := strings.Join(blocking, " "); got != c.blocking {
-				t.Errorf("blocking %q, want %q (notes %q)", got, c.blocking, res.Notes)
+				t.Errorf("blocking %q, want %q (notes %q)", got, c.blocking, res.Unverified)
 			}
 			if got := strings.Join(dotnet.calls, ", "); !strings.HasPrefix(got, c.calls) || strings.Contains(got, "Other") {
 				t.Errorf("dotnet calls %q, want %q first", got, c.calls)

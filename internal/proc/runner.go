@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
 
@@ -26,12 +27,14 @@ type Request struct {
 	Timeout        time.Duration     // hard timeout; <= 0 uses ctx deadline only
 	MaxOutputBytes int               // <= 0 defaults to DefaultMaxOutputBytes
 	LogFile        string            // optional path to mirror full raw output for humans
+	SplitStderr    bool              // keep stderr out of Output, for output that is parsed or used as content
 }
 
 // Result captures the outcome of running a child process.
 type Result struct {
 	ExitCode  int
-	Output    string // merged stdout+stderr in emission order (UTF-8)
+	Output    string // merged stdout+stderr in emission order (UTF-8); only stdout with SplitStderr
+	Stderr    string // only with SplitStderr
 	Truncated bool   // true when output exceeded MaxOutputBytes and the head was dropped
 	TimedOut  bool
 	Elapsed   time.Duration
@@ -89,6 +92,10 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 	merged := &syncWriter{w: io.MultiWriter(writers...)}
 	cmd.Stdout = merged
 	cmd.Stderr = merged
+	errBuf := newTailBuffer(maxBytes)
+	if req.SplitStderr {
+		cmd.Stderr = errBuf
+	}
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -99,7 +106,7 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 
 	waitCh := make(chan error, 1)
 	go func() {
-		waitCh <- cmd.Wait()
+		waitCh <- safe.Do(cmd.Wait)
 	}()
 
 	var waitErr error
@@ -132,6 +139,7 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 	return Result{
 		ExitCode:  exitCode,
 		Output:    buf.String(),
+		Stderr:    errBuf.String(),
 		Truncated: buf.Truncated(),
 		TimedOut:  timedOut,
 		Elapsed:   elapsed,

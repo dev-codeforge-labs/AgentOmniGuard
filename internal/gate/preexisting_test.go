@@ -86,7 +86,7 @@ func TestOldFailuresAreToldApartOnACopyOfTheBaseline(t *testing.T) {
 			want = "LegacyTest ATest" // no evidence that it is old, so it keeps blocking
 		}
 		if got := strings.Join(blocking, " "); got != want {
-			t.Errorf("baselineCompiles=%v: blocking %q, want %q (notes %q)", baselineCompiles, got, want, res.Notes)
+			t.Errorf("baselineCompiles=%v: blocking %q, want %q (notes %q)", baselineCompiles, got, want, res.Unverified)
 		}
 		if len(runner.roots) != 2 || runner.roots[1] == root {
 			t.Fatalf("expected one run on a copy, got %q", runner.roots)

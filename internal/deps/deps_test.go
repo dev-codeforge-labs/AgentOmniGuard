@@ -7,10 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 )
 
@@ -153,5 +156,40 @@ func TestOSVSeverityComesFromTheFullAdvisory(t *testing.T) {
 	got, err = osvServer(t, advisories, true).QueryBatch(context.Background(), list[1:2])
 	if v := got["log4j@2.14.1"]; err != nil || len(v) != 1 || v[0].ID != "ID-1" || v[0].Severity != model.SeverityMajor {
 		t.Errorf("details unavailable: got %+v (%v)", got, err)
+	}
+}
+
+func TestManifestCheckLooksOnlyAtWhatChanged(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "deps.txt"), []byte("old 1.0.0\nnew 2.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parse := func(rel string, data []byte) (list []Dependency, ok bool) {
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if name, version, found := strings.Cut(line, " "); found {
+				list = append(list, Dependency{Name: name, Version: version, Ecosystem: "PyPI"})
+			}
+		}
+		return list, rel == "deps.txt"
+	}
+	cfg := config.Default()
+	check := ManifestCheck{ProjectRoot: root, ChangedFiles: []string{"README.md", "deps.txt"}, Baselines: map[string]string{"deps.txt": "old 1.0.0\n"},
+		Config: &cfg, Client: fakeOSVClient{err: errors.New("offline")}, Parse: parse}
+	if _, unverified := check.Run(context.Background()); len(unverified) != 1 {
+		t.Errorf("a failed query must be told, got %q", unverified)
+	}
+	check.Baselines["deps.txt"] = "old 1.0.0\nnew 2.0.0\n"
+	if findings, unverified := check.Run(context.Background()); len(findings)+len(unverified) != 0 {
+		t.Errorf("nothing changed, got %+v, %q", findings, unverified)
+	}
+	check.Baselines["deps.txt"] = ""
+	cfg.Deps.OSV.Enabled = false
+	if _, unverified := check.Run(context.Background()); len(unverified) != 0 {
+		t.Errorf("OSV is off by choice, got %q", unverified)
+	}
+	check.ChangedFiles = []string{"deps.txt"}
+	check.ProjectRoot = t.TempDir()
+	if findings, unverified := check.Run(context.Background()); len(findings)+len(unverified) != 0 {
+		t.Errorf("a deleted manifest adds nothing, got %+v, %q", findings, unverified)
 	}
 }

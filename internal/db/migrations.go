@@ -18,9 +18,9 @@ const (
 // MigrationContext supplies baseline, current content, and sibling filenames for AOG-DB checks.
 type MigrationContext struct {
 	RelPath      string
-	MovedFrom    string   // non-empty when renamed/moved
-	BaselineText string   // empty when newly created
-	CurrentText  string   // empty when deleted
+	MovedFrom    string // non-empty when renamed/moved
+	BaselineText string // empty when newly created
+	CurrentText  string // empty when deleted
 	Deleted      bool
 	Applied      bool     // true when file existed before session (and committed in git)
 	SiblingPaths []string // other files in the same migration directory (for AOG-DB-003)

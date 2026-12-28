@@ -46,9 +46,9 @@ func TestLoadPrecedenceAndEnvOverrides(t *testing.T) {
 		UserFile:    userFile,
 		ProjectFile: projFile,
 		Env: map[string]string{
-			"AGENTOMNIGUARD_FASTGATE_BUDGETMILLIS":    "6500",
-			"AGENTOMNIGUARD_DEPS_OSV_TIMEOUTSECONDS":  "9",
-			"AGENTOMNIGUARD_DISABLED":                 "1", // ignored by config loader
+			"AGENTOMNIGUARD_FASTGATE_BUDGETMILLIS":   "6500",
+			"AGENTOMNIGUARD_DEPS_OSV_TIMEOUTSECONDS": "9",
+			"AGENTOMNIGUARD_DISABLED":                "1", // ignored by config loader
 		},
 	})
 	if err != nil {

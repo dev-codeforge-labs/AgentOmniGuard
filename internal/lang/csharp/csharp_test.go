@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
@@ -325,6 +326,27 @@ C:\repo\src\App.csproj : error NU1101: Unable to find package Ghost.FakePkg. No 
 	for _, want := range []string{deps.RuleDepAdded, deps.RuleDepDowngraded, deps.RuleDepVuln} {
 		if !seen[want] {
 			t.Errorf("expected %s, got %+v", want, findings)
+		}
+	}
+}
+
+func TestOnlyTheAssignedLiteralIsASecret(t *testing.T) {
+	const value = `"9f8e7d6c5b4a3f2e"`
+	cfg := config.Default()
+	for expr, secret := range map[string]bool{
+		value: true, "x ?? " + value: true, "Encoding.UTF8.GetBytes(" + value + ")": true, "new ApiKey(" + value + ")": true,
+		"config[" + value + "]": false, "Environment.GetEnvironmentVariable(" + value + ")": false, "() => Load(" + value + ")": false,
+	} {
+		for _, target := range []string{"var apiKey", "this.ApiKey"} {
+			findings, err := NewAnalyzer().AnalyzeFile(context.Background(), lang.FileContext{RelPath: "src/A.cs", Config: &cfg,
+				Content: []byte("class A\n{\n    void F()\n    {\n        " + target + " = " + expr + ";\n    }\n}\n")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := slices.ContainsFunc(findings, func(f model.Finding) bool { return f.RuleID == "AOG-SEC-008" })
+			if got != secret {
+				t.Errorf("%s = %s: reported %v, want %v", target, expr, got, secret)
+			}
 		}
 	}
 }

@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/report"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/syntax"
 )
 
 // EndOfTurnGate runs full per-stack compilation, affected tests, deep analyzers,
@@ -40,12 +42,12 @@ type EndOfTurnGate struct {
 // Run evaluates everything changed in the current turn across all affected stacks.
 func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.GateResult {
 	start := time.Now()
-	var notes []string
+	var unverified []string
 	store := StateStore{Paths: g.Paths}
 
 	tamperFindings := g.ConfigGuard.TamperFindings(event.SessionID)
 	if g.Config != nil && !g.Config.FullGate.Enabled {
-		return g.finalize(event, tamperFindings, nil, notes, nil, start)
+		return g.finalize(event, tamperFindings, nil, unverified, nil, start)
 	}
 
 	// 1. Compute the turn's changed set: ledger U git dirty files + pending files from prior block.
@@ -66,8 +68,9 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	if g.Git != nil {
 		dirty, err := g.Git.DirtyFiles(ctx)
 		if err != nil {
-			if errors.Is(err, change.ErrGitDubiousOwnership) {
-				notes = append(notes, err.Error()+"; shell edits could not be detected.")
+			// Without a repository there is nothing to report: only the hooks can see the edits.
+			if isRepo, _ := g.Git.IsRepo(ctx); isRepo || errors.Is(err, change.ErrGitDubiousOwnership) {
+				unverified = append(unverified, "Files changed by shell commands could not be listed: "+err.Error())
 			}
 		} else {
 			for _, rel := range dirty {
@@ -115,7 +118,7 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 				KnownHashes: hashes,
 			})
 		}
-		return g.finalize(event, nil, nil, notes, nil, start)
+		return g.finalize(event, nil, nil, unverified, nil, start)
 	}
 
 	changedRel := make([]string, 0, len(changedSet))
@@ -144,9 +147,10 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	affectedStacks = append(affectedStacks, repo.DependentTestStacks(affectedStacks)...)
 	allCompiled := true
 	broken := make(map[string]bool) // .NET projects that do not compile
-	for _, st := range affectedStacks {
+	accepted := make([]bool, len(affectedStacks))
+	for i, st := range affectedStacks {
 		if runCtx.Err() != nil {
-			notes = append(notes, "Some builds/tests were skipped: time budget exhausted (end-of-turn).")
+			unverified = append(unverified, "Some builds/tests were skipped: time budget exhausted (end-of-turn).")
 			break
 		}
 		if slices.ContainsFunc(st.References, func(ref string) bool { return broken[ref] }) {
@@ -157,10 +161,12 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 			continue
 		}
 		stackFiles := filterFilesForStack(changedRel, st)
-		compileOut, err := runner.Compile(runCtx, st, stackFiles)
-		notes = append(notes, compileOut.Notes...)
+		compileOut, err := bounded(runCtx, processGrace, func() (lang.BuildOutcome, error) {
+			return runner.Compile(runCtx, st, stackFiles)
+		})
+		unverified = append(unverified, compileOut.Unverified...)
 		if err != nil {
-			notes = append(notes, "Build runner ("+string(st.Kind)+") failed: "+err.Error())
+			unverified = append(unverified, "Build runner ("+string(st.Kind)+") failed: "+err.Error())
 			allCompiled = false
 			continue
 		}
@@ -170,11 +176,14 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 			broken[st.RelRoot] = st.Kind == project.StackCSharp
 			continue
 		}
+		accepted[i] = len(compileOut.Unverified) == 0
 		if g.Config == nil || g.Config.Tests.Scope != "none" {
-			testOut, err := runner.RunAffectedTests(runCtx, st, stackFiles, g.testOptions())
-			notes = append(notes, testOut.Notes...)
+			testOut, err := bounded(runCtx, processGrace, func() (lang.TestOutcome, error) {
+				return runner.RunAffectedTests(runCtx, st, stackFiles, g.testOptions())
+			})
+			unverified = append(unverified, testOut.Unverified...)
 			if err != nil {
-				notes = append(notes, "Test runner ("+string(st.Kind)+") failed: "+err.Error())
+				unverified = append(unverified, "Test runner ("+string(st.Kind)+") failed: "+err.Error())
 			} else {
 				allFindings = append(allFindings, testOut.Findings...)
 			}
@@ -183,7 +192,7 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 
 	// 2b. Tests that already failed before the session must not be blamed on it.
 	if g.Config == nil || !strings.EqualFold(g.Config.Tests.UnrelatedFailures, "block") {
-		notes = append(notes, g.markPreExistingFailures(runCtx, event.SessionID, reg, affectedStacks, changedRel, allFindings)...)
+		unverified = append(unverified, g.markPreExistingFailures(runCtx, event.SessionID, reg, affectedStacks, changedRel, allFindings)...)
 	}
 
 	// 3. Acquire baselines for every changed file (including shell-edited files not yet in ledger).
@@ -231,16 +240,23 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 		}
 		for _, da := range reg.DeepAnalyzers() {
 			if runCtx.Err() != nil {
-				notes = append(notes, "Deep analyzer "+da.Name()+" skipped: time budget exhausted.")
+				unverified = append(unverified, "Deep analyzer "+da.Name()+" skipped: time budget exhausted.")
 				break
 			}
-			fnd, daNotes, err := da.Analyze(runCtx, req)
-			notes = append(notes, daNotes...)
+			type deepOutcome struct {
+				findings   []model.Finding
+				unverified []string
+			}
+			out, err := bounded(runCtx, processGrace, func() (o deepOutcome, err error) {
+				o.findings, o.unverified, err = da.Analyze(runCtx, req)
+				return o, err
+			})
+			unverified = append(unverified, out.unverified...)
 			if err != nil {
-				notes = append(notes, "Deep analyzer "+da.Name()+" error: "+err.Error())
+				unverified = append(unverified, "Deep analyzer "+da.Name()+" error: "+err.Error())
 				continue
 			}
-			fnd = slices.DeleteFunc(change.ApplyConfigPolicy(fnd, g.Config), func(f model.Finding) bool {
+			fnd := slices.DeleteFunc(change.ApplyConfigPolicy(out.findings, g.Config), func(f model.Finding) bool {
 				return change.InBuildOutput(g.Paths.ProjectRoot(), f.File)
 			})
 			allFindings = append(allFindings, fnd...)
@@ -248,11 +264,12 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	}
 
 	// 5. File-local catch-up for all changed files (catches shell edits invisible to edit hooks).
-	fastFindings, newSups, fastNotes := RunFastPipeline(runCtx, g.Paths, g.Config, repo, reg, filesUnderCheck)
+	fastFindings, newSups, fastUnverified := RunFastPipeline(runCtx, g.Paths, g.Config, repo, reg, filesUnderCheck)
+	fastFindings, refuted := dropRefutedSyntaxErrors(fastFindings, affectedStacks, accepted)
 	allFindings = append(allFindings, fastFindings...)
-	notes = append(notes, fastNotes...)
+	unverified = append(append(unverified, fastUnverified...), refuted...)
 
-	res := g.finalize(event, allFindings, newSups, notes, touched, start)
+	res := g.finalize(event, allFindings, newSups, unverified, touched, start)
 
 	if g.AllUncommitted {
 		return res
@@ -281,6 +298,56 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	return res
 }
 
+// compiledBy names the stacks whose build step reads each kind of source.
+var compiledBy = map[string][]project.StackKind{
+	".java": {project.StackJava},
+	".cs":   {project.StackCSharp},
+	".py":   {project.StackPython},
+	".rs":   {project.StackRust},
+	".ts":   {project.StackTypeScript, project.StackAngular},
+	".tsx":  {project.StackTypeScript},
+}
+
+// splitUnsureSyntaxErrors takes out the syntax errors that a compiler will judge at the end of the turn.
+// In the middle of the work they are only advice, like the compilation errors, since the grammar can be wrong.
+func splitUnsureSyntaxErrors(findings []model.Finding, cfg *config.Config) (sure, unsure []model.Finding) {
+	if cfg != nil && strings.EqualFold(cfg.FastGate.CompileErrors, "block") {
+		return findings, nil
+	}
+	for _, f := range findings {
+		if f.RuleID == syntax.RuleSyntaxError && compiledBy[strings.ToLower(filepath.Ext(f.File))] != nil {
+			f.Message = "The compiler will decide at the end of the turn. " + f.Message
+			unsure = append(unsure, f)
+		} else {
+			sure = append(sure, f)
+		}
+	}
+	return sure, unsure
+}
+
+// dropRefutedSyntaxErrors removes the syntax errors of files that the real compiler has accepted.
+// The embedded grammars lag behind the languages and do not know every valid construct.
+func dropRefutedSyntaxErrors(findings []model.Finding, stacks []project.Stack, accepted []bool) (kept []model.Finding, unverified []string) {
+	for _, f := range findings {
+		compiled := false
+		if f.RuleID == syntax.RuleSyntaxError {
+			for i, st := range stacks {
+				if st.ContainsFile(f.File) && slices.Contains(compiledBy[strings.ToLower(filepath.Ext(f.File))], st.Kind) {
+					if compiled = accepted[i]; !compiled {
+						break
+					}
+				}
+			}
+		}
+		if !compiled {
+			kept = append(kept, f)
+			continue
+		}
+		unverified = append(unverified, fmt.Sprintf("%s compiles, but uses syntax that AgentOmniGuard cannot read (line %d); most rules were not applied to it", f.File, f.Line))
+	}
+	return kept, unverified
+}
+
 func (g *EndOfTurnGate) resolveBaseline(ctx context.Context, sessionID, rel string) change.Baseline {
 	if !g.AllUncommitted {
 		if base, ok := g.Tracker.ReadBaseline(sessionID, rel); ok {
@@ -302,7 +369,7 @@ func (g *EndOfTurnGate) finalize(
 	event model.HookEvent,
 	allFindings []model.Finding,
 	newSups []model.Suppression,
-	notes []string,
+	unverified []string,
 	touched map[string]string,
 	start time.Time,
 ) model.GateResult {
@@ -313,7 +380,7 @@ func (g *EndOfTurnGate) finalize(
 		Verdict:         verdict,
 		Blocking:        blocking,
 		Advisory:        advisory,
-		Notes:           notes,
+		Unverified:      unverified,
 		NewSuppressions: newSups,
 		Elapsed:         time.Since(start),
 	}

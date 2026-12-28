@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -13,7 +14,11 @@ type Match struct {
 	End   int
 }
 
-const minSecretValueLen = 8
+const (
+	minSecretValueLen = 8
+
+	secretWords = `password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|private[_-]?key|credentials`
+)
 
 type formatRule struct {
 	kind string
@@ -21,7 +26,13 @@ type formatRule struct {
 }
 
 var (
-	secretNameRe = regexp.MustCompile(`(?i)(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|private[_-]?key|credentials)`)
+	secretNameRe = regexp.MustCompile(`(?i)(?:` + secretWords + `)`)
+
+	// Names of values that must be unpredictable, which also covers what identifies a session.
+	unpredictableNameRe = regexp.MustCompile(`(?i)(?:token|password|passwd|pwd|secret|salt|nonce|otp|session|api[_-]?key|access[_-]?key|private[_-]?key|credential)`)
+
+	// Tokens that are counted or parsed, not presented: maxTokens, tokenizer.
+	countedTokenRe = regexp.MustCompile(`(?i)tokeni[sz]\w*|(?:max|min|num|total|prompt|completion|input|output|cached)[_-]?tokens?`)
 
 	// Last words of a name that is about a secret without holding one (tokenUrl, PASSWORD_FIELD).
 	notSecretEndings = []string{
@@ -33,11 +44,14 @@ var (
 		"claim", "selector", "column", "regex", "pattern", "scope", "envvar", "route",
 	}
 
+	tokenWordRe = regexp.MustCompile(`(?i)tokens?`)
+
 	// Values that are a URL, a path, a number or a switch rather than a credential.
 	notSecretValueRe = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://.*|classpath:.*|file:.*|[./~].*|-?\d+(?:\.\d+)?[a-z]{0,2}|true|false|on|off|yes|no|none|null)$`)
 
 	// Several plain words joined by separators: "X-Auth-Token", "app.auth.token".
 	wordyIdentifierRe = regexp.MustCompile(`^[A-Za-z]+(?:[._:/-][A-Za-z]+)+$`)
+	templateRe        = regexp.MustCompile(`[${]\{|\{[\w.]*\}|<[\w-]+>`)
 	authSchemeRe      = regexp.MustCompile(`(?i)^(?:bearer|basic)\s+\S+$`)
 
 	placeholderRe = regexp.MustCompile(`(?i)^(change(_?me)?|todo|fixme|n/?a|placeholder|example|dummy|sample|test|your[-_].*)$`)
@@ -61,6 +75,9 @@ func FindKnownFormats(text string) []Match {
 	for _, rule := range knownFormats {
 		locs := rule.re.FindAllStringIndex(text, -1)
 		for _, loc := range locs {
+			if templateRe.MatchString(text[loc[0]:loc[1]]) {
+				continue // "postgres://{user}:{password}@host" is filled in elsewhere
+			}
 			matches = append(matches, Match{
 				Kind:  rule.kind,
 				Start: loc[0],
@@ -77,38 +94,71 @@ func FindKnownFormats(text string) []Match {
 	return matches
 }
 
-// LooksLikeSecretName reports whether an identifier/key name suggests a secret.
-func LooksLikeSecretName(identifier string) bool {
-	return secretNameRe.MatchString(identifier)
+// InCode is the only judge of literals in source code. It returns what is wrong with value, a string
+// assigned to name ("" when it is not assigned to anything), or "" when it is not a secret.
+func InCode(name, value string) string {
+	if kind := knownFormat(value); kind != "" {
+		return fmt.Sprintf("String literal contains a %s.", kind)
+	}
+	// Constants often hold the name of a secret (ACCESS_TOKEN = "access_token") or a sentence about
+	// it instead of the secret.
+	v := strings.TrimSpace(value)
+	switch {
+	case !isSecretShaped(name, v),
+		strings.ContainsAny(v, " \t\r\n") && !authSchemeRe.MatchString(v),
+		wordyIdentifierRe.MatchString(v) && secretNameRe.MatchString(v),
+		onlyNamesToken(name) && !strings.ContainsAny(v, "0123456789"),
+		strings.Contains(normalizeName(name), normalizeName(v)):
+		return ""
+	}
+	return fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", name)
+}
+
+// InConfig is InCode for the entries of configuration files. There a key always holds its value, so
+// "jwt.secret: my-super-secret-key" is a weak secret and not the name of one.
+func InConfig(key, leaf, value string) string {
+	if kind := knownFormat(value); kind != "" {
+		return fmt.Sprintf("'%s' holds a value in the format of a %s.", key, kind)
+	}
+	v := strings.TrimSpace(value)
+	if !isSecretShaped(leaf, v) || strings.Contains(v, " ") {
+		return ""
+	}
+	return fmt.Sprintf("'%s' holds a literal value that looks like a secret.", key)
+}
+
+// onlyNamesToken reports whether "token" is all that makes name look secret. In a lexer or an editor
+// it is a piece of text (token = "string.quoted"), while real tokens practically always have digits.
+func onlyNamesToken(name string) bool {
+	return !secretNameRe.MatchString(tokenWordRe.ReplaceAllString(name, ""))
+}
+
+func knownFormat(value string) string {
+	if found := FindKnownFormats(value); len(found) > 0 {
+		return found[0].Kind
+	}
+	return ""
 }
 
 // NamesSecretHolder reports whether identifier names something that holds a secret (dbPassword),
 // as opposed to something that is merely about one (passwordField, TOKEN_URL).
 func NamesSecretHolder(identifier string) bool {
-	return LooksLikeSecretName(identifier) && !hasNotSecretEnding(identifier)
+	return secretNameRe.MatchString(countedTokenRe.ReplaceAllString(identifier, "")) && !hasNotSecretEnding(identifier)
 }
 
-// IsSecretShaped reports whether identifier looks like a secret holding a
-// non-trivial, non-placeholder value (length >= 8).
-func IsSecretShaped(identifier, value string) bool {
-	v := strings.TrimSpace(value)
-	return NamesSecretHolder(identifier) && len(v) >= minSecretValueLen && !IsPlaceholder(v) && !notSecretValueRe.MatchString(v)
+// NeedsStrongRandom reports whether identifier names a value that an attacker must not guess.
+func NeedsStrongRandom(identifier string) bool {
+	return unpredictableNameRe.MatchString(identifier)
 }
 
-// IsHardcodedSecret is IsSecretShaped for literals in source code, where constants often hold the
-// name of a secret (ACCESS_TOKEN = "access_token") or a sentence about it instead of the secret.
-func IsHardcodedSecret(identifier, value string) bool {
-	if !IsSecretShaped(identifier, value) {
-		return false
-	}
-	v := strings.TrimSpace(value)
-	if strings.ContainsAny(v, " \t\r\n") {
-		return authSchemeRe.MatchString(v)
-	}
-	if wordyIdentifierRe.MatchString(v) && LooksLikeSecretName(v) {
-		return false
-	}
-	return !strings.Contains(normalizeName(identifier), normalizeName(v))
+// MayHoldSecret is the widest judge, for output that must not leak: masking too much is harmless.
+func MayHoldSecret(name string) bool {
+	return configSecretKeyRe.MatchString(name)
+}
+
+func isSecretShaped(identifier, v string) bool {
+	return NamesSecretHolder(identifier) && len(v) >= minSecretValueLen && !IsPlaceholder(v) &&
+		!notSecretValueRe.MatchString(v) && !strings.Contains(v, "${") && !strings.Contains(v, "{{")
 }
 
 func normalizeName(s string) string {

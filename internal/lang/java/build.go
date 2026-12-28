@@ -22,6 +22,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for Maven and Gradle Java stacks.
@@ -50,19 +51,6 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 
 func (b *BuildRunner) ID() project.StackKind { return project.StackJava }
 
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
-	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
-
 // Compile runs Maven (`test-compile`) or Gradle (`compileJava compileTestJava`) on affected modules.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	switch stack.BuildTool {
@@ -72,30 +60,30 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 		return b.compileGradle(ctx, stack, changedFiles)
 	default:
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"No Maven or Gradle build descriptor found for Java stack; native compile skipped."},
+			CompileOK:  true,
+			Unverified: []string{"No Maven or Gradle build descriptor found for Java stack; native compile skipped."},
 		}, nil
 	}
 }
 
 func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	isWin := runtime.GOOS == "windows"
-	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, b.effectiveEnv(), isWin)
+	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, lang.EnvOr(b.env), isWin)
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"Maven executable (mvnw/mvnd/mvn) not found; Java compile skipped."},
+			CompileOK:  true,
+			Unverified: []string{"Maven executable (mvnw/mvnd/mvn) not found; Java compile skipped."},
 		}, nil
 	}
 
 	res, err := b.runMaven(ctx, stack, tool, affectedModules(stack, changedFiles), "test-compile")
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("Maven invocation failed: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("Maven invocation failed: %v", err)}}, nil
 	}
 	if res.TimedOut {
 		return lang.BuildOutcome{
-			CompileOK: false,
-			Notes:     []string{"Maven test-compile timed out before finishing."},
+			CompileOK:  false,
+			Unverified: []string{"Maven test-compile timed out before finishing."},
 		}, nil
 	}
 
@@ -113,10 +101,10 @@ func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, cha
 			Severity:    model.SeverityBlocker,
 			Engine:      "maven",
 			Language:    "java",
-			File:        relOrDefault(stack.RelRoot, "pom.xml"),
+			File:        relpath.Join(stack.RelRoot, "pom.xml"),
 			Message:     summarizeBuildFailure(res.Output),
 			Remediation: "Fix the Maven compilation or dependency error shown in the build output.",
-			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", relOrDefault(stack.RelRoot, "pom.xml"), "maven-compile-failed"),
+			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", relpath.Join(stack.RelRoot, "pom.xml"), "maven-compile-failed"),
 		})
 	}
 	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
@@ -150,11 +138,11 @@ func (b *BuildRunner) runMaven(ctx context.Context, stack project.Stack, tool pr
 
 func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	isWin := runtime.GOOS == "windows"
-	tool, ok := project.LocateGradle(stack.AbsRoot, b.effectiveEnv(), isWin)
+	tool, ok := project.LocateGradle(stack.AbsRoot, lang.EnvOr(b.env), isWin)
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"Gradle executable (gradlew/gradle) not found; Java compile skipped."},
+			CompileOK:  true,
+			Unverified: []string{"Gradle executable (gradlew/gradle) not found; Java compile skipped."},
 		}, nil
 	}
 
@@ -164,10 +152,10 @@ func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, ch
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("Gradle invocation failed: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("Gradle invocation failed: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"Gradle compile timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"Gradle compile timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.BuildOutcome{CompileOK: true}, nil
@@ -183,10 +171,10 @@ func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, ch
 			Severity:    model.SeverityBlocker,
 			Engine:      "gradle",
 			Language:    "java",
-			File:        relOrDefault(stack.RelRoot, "build.gradle"),
+			File:        relpath.Join(stack.RelRoot, "build.gradle"),
 			Message:     summarizeBuildFailure(res.Output),
 			Remediation: "Fix the Gradle compilation or dependency error.",
-			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", relOrDefault(stack.RelRoot, "build.gradle"), "gradle-compile-failed"),
+			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", relpath.Join(stack.RelRoot, "build.gradle"), "gradle-compile-failed"),
 		})
 	}
 	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
@@ -206,7 +194,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		selected = SelectAffectedTests(stack, changedFiles, maxClasses, opts.IncludeIntegration)
 		if len(selected) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected Java test classes matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected Java test classes matched the edited files."}}, nil
 		}
 	}
 
@@ -222,9 +210,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 }
 
 func (b *BuildRunner) runMavenTests(ctx context.Context, stack project.Stack, changedFiles, selected []string, startedAt time.Time) (lang.TestOutcome, error) {
-	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
-		return lang.TestOutcome{Notes: []string{"Maven not found; Java tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"Maven not found; Java tests skipped."}}, nil
 	}
 	// The selected classes are only in some of the modules; Surefire 3 has its own option for that.
 	goals := []string{"surefire:test", "-DfailIfNoTests=false", "-Dsurefire.failIfNoSpecifiedTests=false"}
@@ -237,10 +225,10 @@ func (b *BuildRunner) runMavenTests(ctx context.Context, stack project.Stack, ch
 	}
 	res, err := b.runMaven(ctx, stack, tool, affectedModules(stack, changedFiles), goals...)
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("Maven test run failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("Maven test run failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"Maven tests timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"Maven tests timed out."}}, nil
 	}
 	findings := ParseJUnitReports(stack.AbsRoot, stack.RelRoot, startedAt)
 	if res.ExitCode != 0 && len(findings) == 0 {
@@ -251,19 +239,19 @@ func (b *BuildRunner) runMavenTests(ctx context.Context, stack project.Stack, ch
 			Severity:    model.SeverityBlocker,
 			Engine:      "junit",
 			Language:    "java",
-			File:        relOrDefault(stack.RelRoot, "pom.xml"),
+			File:        relpath.Join(stack.RelRoot, "pom.xml"),
 			Message:     summarizeBuildFailure(res.Output),
 			Remediation: "Inspect the failing Maven Surefire run and fix the broken test or implementation.",
-			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", relOrDefault(stack.RelRoot, "pom.xml"), "surefire-failed"),
+			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", relpath.Join(stack.RelRoot, "pom.xml"), "surefire-failed"),
 		})
 	}
 	return lang.TestOutcome{Findings: findings}, nil
 }
 
 func (b *BuildRunner) runGradleTests(ctx context.Context, stack project.Stack, selected []string, startedAt time.Time) (lang.TestOutcome, error) {
-	tool, ok := project.LocateGradle(stack.AbsRoot, b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateGradle(stack.AbsRoot, lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
-		return lang.TestOutcome{Notes: []string{"Gradle not found; Java tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"Gradle not found; Java tests skipped."}}, nil
 	}
 	args := append([]string{}, tool.Command...)
 	args = append(args, "-q", "--console=plain", "test")
@@ -279,10 +267,10 @@ func (b *BuildRunner) runGradleTests(ctx context.Context, stack project.Stack, s
 	args = append(args, b.gradleArgs...)
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("Gradle test run failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("Gradle test run failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"Gradle tests timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"Gradle tests timed out."}}, nil
 	}
 	findings := ParseJUnitReports(stack.AbsRoot, stack.RelRoot, startedAt)
 	if res.ExitCode != 0 && len(findings) == 0 {
@@ -293,10 +281,10 @@ func (b *BuildRunner) runGradleTests(ctx context.Context, stack project.Stack, s
 			Severity:    model.SeverityBlocker,
 			Engine:      "junit",
 			Language:    "java",
-			File:        relOrDefault(stack.RelRoot, "build.gradle"),
+			File:        relpath.Join(stack.RelRoot, "build.gradle"),
 			Message:     summarizeBuildFailure(res.Output),
 			Remediation: "Inspect the failing Gradle test run and fix the broken test or implementation.",
-			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", relOrDefault(stack.RelRoot, "build.gradle"), "gradle-test-failed"),
+			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", relpath.Join(stack.RelRoot, "build.gradle"), "gradle-test-failed"),
 		})
 	}
 	return lang.TestOutcome{Findings: findings}, nil
@@ -470,7 +458,7 @@ var (
 	// Multi-line javac detail lines (symbol:, location:, required:, found:, reason:)
 	reJavacDetail = regexp.MustCompile(`^(?:\[ERROR\]\s+)?\s*(symbol|location|required|found|reason):\s*(.+)$`)
 	// Maven unresolved artifact (including cached failure format from second build onward)
-	reMavenUnresolved = regexp.MustCompile(`(?i)(?:Could not find artifact|Could not resolve dependencies for project|Failure to find)\s+([^\s:]+:[^\s:]+(?::[^\s:,]+)*)`)
+	reMavenUnresolved  = regexp.MustCompile(`(?i)(?:Could not find artifact|Could not resolve dependencies for project|Failure to find)\s+([^\s:]+:[^\s:]+(?::[^\s:,]+)*)`)
 	reGradleUnresolved = regexp.MustCompile(`(?i)Could not find\s+([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+)`)
 )
 
@@ -507,7 +495,7 @@ func ParseJavacOutput(output, stackAbsRoot, stackRelRoot, engine string) []model
 }
 
 func makeCompileFinding(rawPath string, line, col int, msg, stackAbsRoot, stackRelRoot, engine string) model.Finding {
-	rel := normalizeReportedPath(rawPath, stackAbsRoot, stackRelRoot)
+	rel := relpath.FromTool(rawPath, stackAbsRoot, stackRelRoot)
 	fix := "Fix the Java compilation error at the reported location."
 	if strings.Contains(msg, `\ufeff`) || strings.Contains(msg, `'\ufeff'`) || strings.Contains(msg, "illegal character: '\\ufeff'") {
 		fix = "Save the file as UTF-8 without a Byte Order Mark (BOM); javac rejects UTF-8 BOM."
@@ -532,7 +520,7 @@ func makeCompileFinding(rawPath string, line, col int, msg, stackAbsRoot, stackR
 func ParseUnresolvedDependencies(output, stackRelRoot, defaultManifest string) []model.Finding {
 	seen := make(map[string]bool)
 	var out []model.Finding
-	file := relOrDefault(stackRelRoot, defaultManifest)
+	file := relpath.Join(stackRelRoot, defaultManifest)
 
 	addCoord := func(coord string) {
 		coord = strings.TrimRight(strings.TrimSpace(coord), ".,;)")
@@ -603,30 +591,6 @@ func summarizeBuildFailure(output string) string {
 	return strings.Join(picked, " | ")
 }
 
-// reMavenDrive matches the paths Maven prints on Windows: "/C:/repo/src/Foo.java".
-var reMavenDrive = regexp.MustCompile(`^/[A-Za-z]:[/\\]`)
-
-// normalizeReportedPath makes a path printed by the build tool relative to the project root.
-func normalizeReportedPath(rawPath, stackAbsRoot, stackRelRoot string) string {
-	p := strings.TrimSpace(rawPath)
-	if reMavenDrive.MatchString(p) {
-		p = p[1:]
-	}
-	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return relOrDefault(stackRelRoot, filepath.ToSlash(rel))
-		}
-	}
-	return filepath.ToSlash(p)
-}
-
-func relOrDefault(relRoot, file string) string {
-	if relRoot == "" || relRoot == "." {
-		return file
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, file))
-}
-
 // --- JUnit XML report parser ---
 
 type junitTestSuite struct {
@@ -683,7 +647,7 @@ func ParseJUnitReports(stackAbsRoot, stackRelRoot string, since time.Time) []mod
 		if err != nil {
 			continue
 		}
-		out = append(out, ParseJUnitXML(data, relOrDefault(stackRelRoot, reportModule(stackAbsRoot, xf)))...)
+		out = append(out, ParseJUnitXML(data, relpath.Join(stackRelRoot, reportModule(stackAbsRoot, xf)))...)
 	}
 	return out
 }
@@ -812,12 +776,12 @@ func extractLineFromStack(stack, fileName string) int {
 
 func classNameToRelPath(fqcn, stackRelRoot string) string {
 	if fqcn == "" {
-		return relOrDefault(stackRelRoot, "src/test/java")
+		return relpath.Join(stackRelRoot, "src/test/java")
 	}
 	// Drop inner-class suffix Foo$Bar
 	if idx := strings.IndexByte(fqcn, '$'); idx >= 0 {
 		fqcn = fqcn[:idx]
 	}
 	rel := filepath.ToSlash(filepath.Join("src", "test", "java", strings.ReplaceAll(fqcn, ".", "/")+".java"))
-	return relOrDefault(stackRelRoot, rel)
+	return relpath.Join(stackRelRoot, rel)
 }

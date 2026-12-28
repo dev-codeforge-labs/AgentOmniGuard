@@ -19,15 +19,15 @@ func TestFindKnownFormatsAndRedact(t *testing.T) {
 }
 
 func TestIsSecretShapedAndPlaceholders(t *testing.T) {
-	if !IsSecretShaped("apiKey", "live_9876543210abcdef") {
+	if !isSecretShaped("apiKey", "live_9876543210abcdef") {
 		t.Error("expected real apiKey literal to be flagged")
 	}
 	for _, placeholder := range []string{"", "changeme", "${DB_PASSWORD}", "<secret>", "********", "short"} {
-		if IsSecretShaped("dbPassword", placeholder) {
+		if isSecretShaped("dbPassword", placeholder) {
 			t.Errorf("placeholder/short %q should not be flagged", placeholder)
 		}
 	}
-	if IsSecretShaped("username", "administrator_long_name") {
+	if isSecretShaped("username", "administrator_long_name") {
 		t.Error("non-secret identifier name should not be flagged")
 	}
 }
@@ -45,7 +45,7 @@ func TestIsHardcodedSecretIgnoresNamesAboutSecrets(t *testing.T) {
 		"passwordLabel":    "Introduce tu password",
 		"ErrWrongPassword": "the password is not valid",
 	} {
-		if IsHardcodedSecret(name, value) {
+		if InCode(name, value) != "" {
 			t.Errorf("%s = %q is not a secret", name, value)
 		}
 	}
@@ -57,7 +57,7 @@ func TestIsHardcodedSecretIgnoresNamesAboutSecrets(t *testing.T) {
 		"clientSecret":  "kX9-qq.Zt_77",
 		"user.password": "hunter2hunter2",
 	} {
-		if !IsHardcodedSecret(name, value) {
+		if InCode(name, value) == "" {
 			t.Errorf("%s = %q must still be reported", name, value)
 		}
 	}
@@ -126,5 +126,36 @@ func TestRedactMasksAssignedSecretsButKeepsCode(t *testing.T) {
 		if got := Redact(code, nil); got != code {
 			t.Errorf("code was altered:\n  %s\n  %s", code, got)
 		}
+	}
+}
+
+func TestCodeAndConfigurationShareTheSameJudge(t *testing.T) {
+	for name, value := range map[string]string{
+		"token":        "string.quoted.double",
+		"tokenData":    "comment line",
+		"tokenizer":    "cl100k_base",
+		"maxTokens":    "limit4096tokens",
+		"db_url":       "postgres://{user}:{password}@{host}/app",
+		"jdbcUrl":      "jdbc:mysql://db/app?user=a&password=${DB_PASSWORD}",
+		"passwordTmpl": "prefix-${DB_PASSWORD}-suffix",
+	} {
+		if got := InCode(name, value); got != "" {
+			t.Errorf("code: %s = %q is not a secret: %s", name, value, got)
+		}
+		if got := InConfig(name, name, value); got != "" && name != "token" {
+			t.Errorf("configuration: %s = %q is not a secret: %s", name, value, got)
+		}
+	}
+	if InCode("SECRET_NAME_KEY", "my-super-secret-key") != "" {
+		t.Error("in code, words that name a secret are its name")
+	}
+	if InConfig("jwt.secret", "secret", "my-super-secret-key") == "" {
+		t.Error("in configuration they are a weak secret")
+	}
+	if InCode("", "x AKIAIOSFODNN7EXAMPLE ${suffix}") == "" || InConfig("a.b", "b", "AKIAIOSFODNN7EXAMPLE ${suffix}") == "" {
+		t.Error("a known format counts next to a template too")
+	}
+	if InCode("accessToken", "9f8e7d6c5b4a3f2e") == "" {
+		t.Error("a real token must be reported")
 	}
 }

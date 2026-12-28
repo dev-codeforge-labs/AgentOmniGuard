@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -22,6 +20,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for Rust using `cargo check --tests --message-format=json`
@@ -57,26 +56,13 @@ func (b *BuildRunner) splitExtraArgs() (cargo, harness []string) {
 	return b.extraArgs, nil
 }
 
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
-	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
-
 // Compile runs `cargo check --tests --message-format=json` and parses JSON compiler errors and unresolved crates.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []string) (lang.BuildOutcome, error) {
-	tool, ok := project.LocateTool("cargo", b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateTool("cargo", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"cargo CLI not found on PATH; Rust build check skipped."},
+			CompileOK:  true,
+			Unverified: []string{"cargo CLI not found on PATH; Rust build check skipped."},
 		}, nil
 	}
 
@@ -86,10 +72,10 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	args = append(append(args, "check", "--workspace", "--tests", "--message-format=json"), cargoArgs...)
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("cargo check failed to start: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("cargo check failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"cargo check timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"cargo check timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.BuildOutcome{CompileOK: true}, nil
@@ -99,7 +85,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	findings = append(findings, ParseCargoUnresolvedCrates(res.Output, stack.RelRoot)...)
 	findings = append(findings, ParseCargoJSONDiagnostics(res.Output, stack.RelRoot, "cargo", false)...)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "Cargo.toml")
+		file := relpath.Join(stack.RelRoot, "Cargo.toml")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "cargo check failed",
@@ -113,35 +99,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "cargo-check-failed"),
 		})
 	}
-	return lang.BuildOutcome{CompileOK: false, Findings: relocateToWorkspace(findings, stack)}, nil
-}
-
-// relocateToWorkspace fixes the path of findings in other crates of the workspace. Cargo prints
-// paths relative to the workspace root, which lies above the stack when the stack is one member.
-func relocateToWorkspace(findings []model.Finding, stack project.Stack) []model.Finding {
-	if stack.RelRoot == "" || stack.RelRoot == "." {
-		return findings
-	}
-	for i, f := range findings {
-		file, ok := strings.CutPrefix(f.File, stack.RelRoot+"/")
-		if !ok || isFile(filepath.Join(stack.AbsRoot, filepath.FromSlash(file))) {
-			continue
-		}
-		abs, rel := stack.AbsRoot, stack.RelRoot
-		for rel != "." {
-			abs, rel = filepath.Dir(abs), path.Dir(rel)
-			if isFile(filepath.Join(abs, filepath.FromSlash(file))) {
-				findings[i].File = path.Join(rel, file)
-				break
-			}
-		}
-	}
-	return findings
-}
-
-func isFile(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	return lang.BuildOutcome{CompileOK: false, Findings: lang.RelocateToWorkspace(findings, stack)}, nil
 }
 
 // RunAffectedTests runs `cargo test` filtered to affected module/integration test targets.
@@ -149,9 +107,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "none") {
 		return lang.TestOutcome{}, nil
 	}
-	tool, ok := project.LocateTool("cargo", b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateTool("cargo", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
-		return lang.TestOutcome{Notes: []string{"cargo CLI not found; Rust tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"cargo CLI not found; Rust tests skipped."}}, nil
 	}
 
 	maxFilters := opts.MaxClasses
@@ -165,7 +123,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		filters := SelectAffectedRustTestFilters(stack, changedFiles, maxFilters)
 		if len(filters) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected Rust test targets matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected Rust test targets matched the edited files."}}, nil
 		}
 		if len(filters) == 1 {
 			args = append(args, filters[0])
@@ -176,10 +134,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("cargo test failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("cargo test failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"cargo test timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"cargo test timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.TestOutcome{}, nil
@@ -187,7 +145,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	findings := ParseCargoTestOutput(res.Output, stack.RelRoot)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "Cargo.toml")
+		file := relpath.Join(stack.RelRoot, "Cargo.toml")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-TEST-001",
 			Title:       "cargo test failed",
@@ -201,7 +159,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, "cargo-test-failed"),
 		})
 	}
-	return lang.TestOutcome{Findings: relocateToWorkspace(findings, stack)}, nil
+	return lang.TestOutcome{Findings: lang.RelocateToWorkspace(findings, stack)}, nil
 }
 
 // SelectAffectedRustTestFilters derives Rust module/test filter names from modified .rs files.
@@ -214,7 +172,7 @@ func SelectAffectedRustTestFilters(stack project.Stack, changedFiles []string, m
 		if !strings.EqualFold(filepath.Ext(f), ".rs") {
 			continue
 		}
-		rel := stripStackRelPrefix(f, stack.RelRoot)
+		rel := relpath.InStack(stack.RelRoot, f)
 		stem := strings.TrimSuffix(filepath.Base(rel), ".rs")
 		if stem == "" || stem == "mod" || stem == "lib" || stem == "main" {
 			// Fall back to parent module directory name if available
@@ -290,11 +248,11 @@ func ParseCargoJSONDiagnostics(output, stackRelRoot, engine string, includeWarni
 			continue
 		}
 
-		file := relOrDefault(stackRelRoot, "src/lib.rs")
+		file := relpath.Join(stackRelRoot, "src/lib.rs")
 		lineStart, lineEnd, col := 0, 0, 0
 		for _, sp := range cm.Message.Spans {
-			if sp.IsPrimary || file == relOrDefault(stackRelRoot, "src/lib.rs") {
-				file = relOrDefault(stackRelRoot, sp.FileName)
+			if sp.IsPrimary || file == relpath.Join(stackRelRoot, "src/lib.rs") {
+				file = relpath.Join(stackRelRoot, sp.FileName)
 				lineStart = sp.LineStart
 				lineEnd = sp.LineEnd
 				col = sp.ColumnStart
@@ -354,7 +312,7 @@ var reCargoUnresolved = regexp.MustCompile(`(?i)no matching package named ` + "`
 func ParseCargoUnresolvedCrates(output, stackRelRoot string) []model.Finding {
 	seen := make(map[string]bool)
 	var out []model.Finding
-	file := relOrDefault(stackRelRoot, "Cargo.toml")
+	file := relpath.Join(stackRelRoot, "Cargo.toml")
 	for _, m := range reCargoUnresolved.FindAllStringSubmatch(output, -1) {
 		pkg := strings.TrimSpace(m[1])
 		if pkg == "" || seen[pkg] {
@@ -444,13 +402,13 @@ func ParseCargoTestOutput(output, stackRelRoot string) []model.Finding {
 	var out []model.Finding
 	for _, name := range failedOrder {
 		pi := panics[name]
-		file := relOrDefault(stackRelRoot, "src/lib.rs")
+		file := relpath.Join(stackRelRoot, "src/lib.rs")
 		lineNo := 0
 		msg := "test failed"
 		stack := ""
 		if pi != nil {
 			if pi.file != "" {
-				file = relOrDefault(stackRelRoot, pi.file)
+				file = relpath.Join(stackRelRoot, pi.file)
 			}
 			lineNo = pi.line
 			if pi.msg != "" {
@@ -484,25 +442,4 @@ func summarizeCargoFailure(out string) string {
 		}
 	}
 	return "cargo command failed."
-}
-
-func stripStackRelPrefix(relPath, stackRelRoot string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	if stackRelRoot == "" || stackRelRoot == "." {
-		return p
-	}
-	prefix := filepath.ToSlash(filepath.Clean(stackRelRoot)) + "/"
-	return strings.TrimPrefix(p, prefix)
-}
-
-func relOrDefault(relRoot, file string) string {
-	f := filepath.ToSlash(file)
-	if relRoot == "" || relRoot == "." {
-		return f
-	}
-	prefix := filepath.ToSlash(relRoot) + "/"
-	if strings.HasPrefix(f, prefix) {
-		return f
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, f))
 }

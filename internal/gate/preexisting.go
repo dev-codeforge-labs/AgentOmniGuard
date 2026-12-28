@@ -16,6 +16,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 )
 
 const (
@@ -75,7 +76,11 @@ func (g *EndOfTurnGate) markPreExistingFailures(
 			}
 		}
 		if pending && ctx.Err() == nil {
-			failures, err := g.runBaselineTests(ctx, sessionID, runner, st, changedRel)
+			var failures map[string]string
+			err := safe.Do(func() (err error) {
+				failures, err = g.runBaselineTests(ctx, sessionID, runner, st, changedRel)
+				return err
+			})
 			if err != nil {
 				notes = append(notes, "Could not check whether the failing tests failed before this session: "+err.Error())
 			}

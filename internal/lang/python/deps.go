@@ -18,6 +18,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // DeepAnalyzer runs END_OF_TURN Python checks:
@@ -39,44 +40,16 @@ func NewDeepAnalyzer(r proc.Runner) *DeepAnalyzer {
 func (*DeepAnalyzer) Name() string { return "python-pypi-osv-ruff" }
 
 func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
 
-	// 1. Python dependency manifest diff + OSV (PyPI)
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
-	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		base := strings.ToLower(filepath.Base(rel))
-		if !isPythonManifest(base) {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseDeps := ParsePythonDependencies(rel, []byte(req.Baselines[rel]))
-		curDeps := ParsePythonDependencies(rel, curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
-		findings = append(findings, diffF...)
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvF...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-
-	// 2. Optional ruff check --output-format=json when external linters are enabled
+	// Optional ruff check --output-format=json when external linters are enabled
 	if req.Config != nil && req.Config.Linters.External && a.Runner != nil {
 		if tool, ok := project.LocateTool("ruff", req.Env, runtime.GOOS == "windows"); ok {
 			for _, st := range req.Repo.AffectedStacks(req.ChangedFiles) {
@@ -88,7 +61,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 					if !strings.EqualFold(filepath.Ext(f), ".py") {
 						continue
 					}
-					rel := stripStackRelPrefix(f, st.RelRoot)
+					rel := relpath.InStack(st.RelRoot, f)
 					abs := filepath.Join(st.AbsRoot, filepath.FromSlash(rel))
 					if info, err := os.Stat(abs); err == nil && !info.IsDir() {
 						pyFiles = append(pyFiles, rel)
@@ -101,14 +74,23 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 				args = append(args, "check", "--output-format=json")
 				args = append(args, pyFiles...)
 				res, err := a.Runner.Run(ctx, proc.Request{Command: args, Dir: st.AbsRoot, Timeout: 20 * time.Second})
-				if err == nil && !res.TimedOut {
+				if problem := lang.RunProblem("ruff", res, err); problem != "" {
+					unverified = append(unverified, problem)
+				} else {
 					findings = append(findings, ParseRuffJSON([]byte(res.Output), st.AbsRoot, st.RelRoot)...)
 				}
 			}
 		}
 	}
 
-	return findings, notes, nil
+	return findings, unverified, nil
+}
+
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	if !isPythonManifest(strings.ToLower(filepath.Base(rel))) {
+		return nil, false
+	}
+	return ParsePythonDependencies(rel, data), true
 }
 
 // --- requirements*.txt & pyproject.toml parsers ---
@@ -317,7 +299,7 @@ func ParseRuffJSON(data []byte, stackAbsRoot, stackRelRoot string) []model.Findi
 	}
 	var out []model.Finding
 	for _, d := range diags {
-		file := normalizePyPath(d.Filename, stackAbsRoot, stackRelRoot)
+		file := relpath.FromTool(d.Filename, stackAbsRoot, stackRelRoot)
 		ruleID := "RUFF:" + d.Code
 		cat := model.CategoryReliability
 		if strings.HasPrefix(d.Code, "S") {

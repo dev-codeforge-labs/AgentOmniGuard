@@ -443,15 +443,15 @@ func detectGradle(repoRoot, dir, rel string) (Stack, []string) {
 func scanTextFrameworks(txt string, out map[string]bool) {
 	low := strings.ToLower(txt)
 	checks := map[string]string{
-		"spring-boot":    "spring-boot",
+		"spring-boot":     "spring-boot",
 		"springframework": "spring-framework",
-		"data-jpa":       "spring-data-jpa",
-		"hibernate":      "hibernate",
-		"jakarta.":       "jakarta",
-		"lombok":         "lombok",
-		"junit-jupiter":  "junit5",
-		"mockito":        "mockito",
-		"testcontainers": "testcontainers",
+		"data-jpa":        "spring-data-jpa",
+		"hibernate":       "hibernate",
+		"jakarta.":        "jakarta",
+		"lombok":          "lombok",
+		"junit-jupiter":   "junit5",
+		"mockito":         "mockito",
+		"testcontainers":  "testcontainers",
 	}
 	for needle, fw := range checks {
 		if strings.Contains(low, needle) {
@@ -504,12 +504,12 @@ func detectCSharp(repoRoot, dir, rel string, csprojs []string) Stack {
 			}
 			low := strings.ToLower(string(data))
 			for needle, fw := range map[string]string{
-				"microsoft.net.sdk.web":          "aspnet-core",
-				"microsoft.aspnetcore":           "aspnet-core",
-				"microsoft.entityframeworkcore":  "ef-core",
-				"xunit":                          "xunit",
-				"nunit":                          "nunit",
-				"mstest":                         "mstest",
+				"microsoft.net.sdk.web":         "aspnet-core",
+				"microsoft.aspnetcore":          "aspnet-core",
+				"microsoft.entityframeworkcore": "ef-core",
+				"xunit":                         "xunit",
+				"nunit":                         "nunit",
+				"mstest":                        "mstest",
 			} {
 				if strings.Contains(low, needle) {
 					frameworks[fw] = true
@@ -571,11 +571,11 @@ func detectRust(repoRoot, dir, rel string) (Stack, []string) {
 		txt := string(data)
 		low := strings.ToLower(txt)
 		for needle, fw := range map[string]string{
-			"tokio":      "tokio",
-			"actix-web":  "actix",
-			"axum":       "axum",
-			"sqlx":       "sqlx",
-			"diesel":     "diesel",
+			"tokio":     "tokio",
+			"actix-web": "actix",
+			"axum":      "axum",
+			"sqlx":      "sqlx",
+			"diesel":    "diesel",
 		} {
 			if strings.Contains(low, needle) {
 				frameworks[fw] = true

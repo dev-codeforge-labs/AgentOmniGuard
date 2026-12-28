@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 )
 
 const (
@@ -138,9 +139,12 @@ func ReadPayload(r io.Reader, timeout time.Duration) (map[string]any, []byte, er
 	}
 	ch := make(chan result, 1)
 	go func() {
-		limited := io.LimitReader(r, MaxPayloadBytes+1)
-		data, err := io.ReadAll(limited)
-		ch <- result{raw: data, err: err}
+		var res result
+		res.err = safe.Do(func() (err error) {
+			res.raw, err = io.ReadAll(io.LimitReader(r, MaxPayloadBytes+1))
+			return err
+		})
+		ch <- res
 	}()
 
 	var raw []byte

@@ -146,3 +146,10 @@ func TestOSRunnerTimeoutKillsProcessTree(t *testing.T) {
 		t.Fatalf("grandchild process %d survived process-tree kill", pid)
 	}
 }
+
+func TestSplitStderrKeepsOutputClean(t *testing.T) {
+	res, err := NewRunner().Run(context.Background(), Request{Command: []string{"go", "tool", "no-such-tool"}, SplitStderr: true})
+	if err != nil || res.Output != "" || !strings.Contains(res.Stderr, "no-such-tool") {
+		t.Errorf("got %+v, %v", res, err)
+	}
+}

@@ -9,7 +9,7 @@ import (
 const (
 	redactedValue = "<redacted:secret>"
 
-	secretNamePart = `[\w.-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|private[_-]?key|credentials)[\w.-]*`
+	secretNamePart = `[\w.-]*(?:` + secretWords + `)[\w.-]*`
 	quotedValue    = `"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|` + "`[^`\n]*`"
 )
 

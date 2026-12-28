@@ -20,6 +20,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // DeepAnalyzer runs END_OF_TURN Go checks:
@@ -42,43 +43,16 @@ func NewDeepAnalyzer(r proc.Runner) *DeepAnalyzer {
 func (*DeepAnalyzer) Name() string { return "go-deps-api-lint" }
 
 func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
 
-	// 1. go.mod dependency diff + OSV
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
-	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		if !strings.EqualFold(filepath.Base(rel), "go.mod") {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseDeps := ParseGoModDependencies([]byte(req.Baselines[rel]))
-		curDeps := ParseGoModDependencies(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, curDeps)
-		findings = append(findings, diffF...)
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvF...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-
-	// 2. Exported Go API compatibility (AOG-API-001) on non-internal, non-main, non-test Go files
+	// Exported Go API compatibility (AOG-API-001) on non-internal, non-main, non-test Go files
 	for _, rel := range req.ChangedFiles {
 		if !strings.EqualFold(filepath.Ext(rel), ".go") || strings.HasSuffix(strings.ToLower(rel), "_test.go") {
 			continue
@@ -98,7 +72,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 		findings = append(findings, checkGoExportedAPIDiff(rel, []byte(baseText), curBytes)...)
 	}
 
-	// 3. Optional golangci-lint when cfg.Linters.External is enabled and tool is on PATH
+	// Optional golangci-lint when cfg.Linters.External is enabled and tool is on PATH
 	if req.Config != nil && req.Config.Linters.External && a.Runner != nil {
 		if tool, ok := project.LocateTool("golangci-lint", req.Env, runtime.GOOS == "windows"); ok {
 			for _, st := range req.Repo.AffectedStacks(req.ChangedFiles) {
@@ -113,14 +87,23 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 				args = append(args, "run", "--out-format=json")
 				args = append(args, pkgs...)
 				res, err := a.Runner.Run(ctx, proc.Request{Command: args, Dir: st.AbsRoot, Timeout: 20 * time.Second})
-				if err == nil && !res.TimedOut {
+				if problem := lang.RunProblem("golangci-lint", res, err); problem != "" {
+					unverified = append(unverified, problem)
+				} else {
 					findings = append(findings, ParseGolangciLintJSON([]byte(res.Output), st.RelRoot)...)
 				}
 			}
 		}
 	}
 
-	return findings, notes, nil
+	return findings, unverified, nil
+}
+
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	if !strings.EqualFold(filepath.Base(rel), "go.mod") {
+		return nil, false
+	}
+	return ParseGoModDependencies(data), true
 }
 
 // --- go.mod parser ---
@@ -272,7 +255,7 @@ func ParseGolangciLintJSON(data []byte, stackRelRoot string) []model.Finding {
 	}
 	var out []model.Finding
 	for _, iss := range rep.Issues {
-		file := relOrDefault(stackRelRoot, iss.Pos.Filename)
+		file := relpath.Join(stackRelRoot, iss.Pos.Filename)
 		ruleID := "GCL:" + iss.FromLinter
 		out = append(out, model.Finding{
 			RuleID:      ruleID,

@@ -8,6 +8,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
@@ -253,13 +254,12 @@ func unquoteRustString(raw string) string {
 // --- Security Rules (AOG-SEC-001, 002, 005, 007, 008, 010) ---
 
 var (
-	reRsSQLKeyword  = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
-	reRsSQLCall     = regexp.MustCompile(`(?:sqlx::query(?:_as|_scalar)?|diesel::sql_query|\.execute|\.query|\.query_one|\.query_opt|\.query_row)$`)
-	reRsWeakCrypto  = regexp.MustCompile(`\b(Md5::new|md5::compute|Sha1::new|sha1::Sha1|Des::new)\b`)
-	reRsShellBin    = regexp.MustCompile(`(?i)"(?:sh|/bin/sh|bash|/bin/bash|cmd|cmd\.exe|powershell|pwsh)"`)
-	reRsPlaceholder = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
-	reRsHardHost    = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
-	reRsTodoImpl    = regexp.MustCompile(`(?i)//\s*todo:?\s*(implement|add|complete|finish|write)\b`)
+	reRsSQLKeyword = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
+	reRsSQLCall    = regexp.MustCompile(`(?:sqlx::query(?:_as|_scalar)?|diesel::sql_query|\.execute|\.query|\.query_one|\.query_opt|\.query_row)$`)
+	reRsWeakCrypto = regexp.MustCompile(`\b(Md5::new|md5::compute|Sha1::new|sha1::Sha1|Des::new)\b`)
+	reRsShellBin   = regexp.MustCompile(`(?i)"(?:sh|/bin/sh|bash|/bin/bash|cmd|cmd\.exe|powershell|pwsh)"`)
+	reRsHardHost   = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
+	reRsTodoImpl   = regexp.MustCompile(`(?i)//\s*todo:?\s*(implement|add|complete|finish|write)\b`)
 )
 
 func (rf *rustFile) checkSecurity() []model.Finding {
@@ -377,7 +377,7 @@ func (rf *rustFile) checkSecurity() []model.Finding {
 			if name == mTxt {
 				continue
 			}
-			if secrets.LooksLikeSecretName(name) {
+			if secrets.NamesSecretHolder(name) {
 				out = append(out, rf.makeFinding("AOG-SEC-010", "Sensitive data logged",
 					model.CategorySecurity, model.SeverityMajor, mac,
 					fmt.Sprintf("Sensitive identifier '%s' is passed to %s!().", name, mTxt),
@@ -404,6 +404,28 @@ func isRustLogMacro(m string) bool {
 	return false
 }
 
+// assignedTo returns the name of the variable or constant that gets the literal as its value. In
+// env::var("API_KEY_2") the literal only names the value.
+func (rf *rustFile) assignedTo(lit *gotreesitter.Node) string {
+	for n := lit.Parent(); n != nil; n = n.Parent() {
+		switch rf.nt(n) {
+		case "let_declaration":
+			return strings.TrimSpace(strings.TrimPrefix(rf.txt(rf.childByField(n, "pattern")), "mut "))
+		case "const_item", "static_item":
+			return strings.TrimSpace(rf.txt(rf.childByField(n, "name")))
+		case "arguments":
+			// Conversions of the text into the value: String::from("..."), SecretString::new("...").
+			fn := rf.txt(rf.childByField(n.Parent(), "function"))
+			if !strings.HasSuffix(fn, "::from") && !strings.HasSuffix(fn, "::new") {
+				return ""
+			}
+		case "token_tree", "block", "closure_expression", "match_pattern", "index_expression":
+			return ""
+		}
+	}
+	return ""
+}
+
 func (rf *rustFile) sec008HardcodedSecrets() []model.Finding {
 	var out []model.Finding
 	reported := make(map[int]bool)
@@ -421,30 +443,11 @@ func (rf *rustFile) sec008HardcodedSecrets() []model.Finding {
 		if rf.isInTestCode(lit) {
 			sev = model.SeverityMajor
 		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
+		varName := rf.assignedTo(lit)
+		if problem := secrets.InCode(varName, val); problem != "" {
 			reported[sl] = true
-			out = append(out, rf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from environment variables (std::env::var) or a secret manager and rotate it if committed."))
-			continue
-		}
-		var varName string
-		if ld := rf.ancestor(lit, "let_declaration"); ld != nil {
-			if p := rf.childByField(ld, "pattern"); p != nil {
-				varName = strings.TrimSpace(strings.TrimPrefix(rf.txt(p), "mut "))
-			}
-		} else if ci := rf.ancestor(lit, "const_item", "static_item"); ci != nil {
-			if n := rf.childByField(ci, "name"); n != nil {
-				varName = strings.TrimSpace(rf.txt(n))
-			}
-		}
-		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
-			reported[sl] = true
-			out = append(out, rf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("Hard-coded secret literal bound to '%s'.", varName),
-				"Load credentials from std::env::var or a secret manager instead of hard-coding them."))
+			out = append(out, rf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, lit, problem,
+				"Load the secret from an environment variable (std::env::var) or a secret manager, and rotate it if it was committed."))
 		}
 	}
 	return out
@@ -705,7 +708,7 @@ func (rf *rustFile) checkPerformanceAndAI() []model.Finding {
 		if val == "" {
 			continue
 		}
-		if reRsPlaceholder.MatchString(val) || strings.Contains(strings.ToLower(val), "example.com") {
+		if lang.IsPlaceholderLiteral(val) {
 			out = append(out, rf.makeFinding("AOG-AI-005", "Placeholder literal",
 				model.CategoryAIDebris, model.SeverityMajor, lit,
 				fmt.Sprintf("Placeholder literal %q left in production code.", val),

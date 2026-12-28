@@ -245,18 +245,8 @@ func CheckConfigSecrets(relPath, content string) []model.Finding {
 	}
 	var out []model.Finding
 	for _, entry := range ParseConfigEntries(relPath, content) {
-		val := entry.Value
-		if val == "" || strings.Contains(val, "${") || strings.Contains(val, "{{") {
-			continue
-		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
-			msg := fmt.Sprintf("'%s' holds a value in the format of a %s.", entry.Key, formats[0].Kind)
-			out = append(out, configSecretFinding(relPath, entry, msg))
-			continue
-		}
-		if secrets.IsSecretShaped(entry.Leaf, val) && !strings.Contains(val, " ") {
-			msg := fmt.Sprintf("'%s' holds a literal value that looks like a secret.", entry.Key)
-			out = append(out, configSecretFinding(relPath, entry, msg))
+		if problem := secrets.InConfig(entry.Key, entry.Leaf, entry.Value); problem != "" {
+			out = append(out, configSecretFinding(relPath, entry, problem))
 		}
 	}
 	return out

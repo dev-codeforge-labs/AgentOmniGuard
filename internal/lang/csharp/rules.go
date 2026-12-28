@@ -8,6 +8,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
@@ -226,7 +227,6 @@ var (
 	reCSTLSBypass   = regexp.MustCompile(`(ServerCertificateCustomValidationCallback|ServerCertificateValidationCallback)\s*=\s*[^;]*=>\s*true|DangerousAcceptAnyServerCertificateValidator`)
 	reCSShellProc   = regexp.MustCompile(`(?i)(cmd(\.exe)?|sh|/bin/sh|bash|/bin/bash|powershell(\.exe)?|pwsh)`)
 	reCSMoneyName   = regexp.MustCompile(`(?i)(^|_)(amount|price|balance|cost|total|fee|tax|salary|payment|money|subtotal|discount|revenue|profit)`)
-	reCSPlaceholder = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
 	reCSHardHost    = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b|(?i)\bServer\s*=\s*[^;]+;\s*Database\s*=`)
 	reCSTodoImpl    = regexp.MustCompile(`(?i)\btodo:?\s*(implement|add|complete|finish|write)\b`)
 )
@@ -344,7 +344,7 @@ func (cf *csFile) checkSecurity() []model.Finding {
 		}
 		for _, id := range cf.descendants(cf.childByField(inv, "arguments"), "identifier") {
 			name := cf.txt(id)
-			if secrets.LooksLikeSecretName(name) {
+			if secrets.NamesSecretHolder(name) {
 				out = append(out, cf.makeFinding("AOG-SEC-010", "Sensitive data logged",
 					model.CategorySecurity, model.SeverityMajor, inv,
 					fmt.Sprintf("Sensitive identifier '%s' is passed to %s().", name, fnTxt),
@@ -399,6 +399,30 @@ func (cf *csFile) checkSecurity() []model.Finding {
 	return out
 }
 
+// assignedTo returns the name of the variable or property that gets the literal as its value. In
+// config["Auth:Key"] and Environment.GetEnvironmentVariable("API_KEY_2") the literal only names the value.
+func (cf *csFile) assignedTo(lit *gotreesitter.Node) string {
+	for n := lit.Parent(); n != nil; n = n.Parent() {
+		switch cf.nt(n) {
+		case "variable_declarator":
+			return cf.txt(cf.childByField(n, "name"))
+		case "assignment_expression":
+			name := cf.txt(cf.childByField(n, "left"))
+			return name[strings.LastIndexByte(name, '.')+1:]
+		case "argument_list":
+			// These turn the text into the value: Encoding.UTF8.GetBytes("..."), new ApiKey("...").
+			call := n.Parent()
+			fn := cf.txt(cf.childByField(call, "function"))
+			if cf.nt(call) != "object_creation_expression" && !strings.HasSuffix(fn, "GetBytes") && !strings.HasSuffix(fn, "FromBase64String") {
+				return ""
+			}
+		case "bracketed_argument_list", "lambda_expression", "initializer_expression", "block":
+			return ""
+		}
+	}
+	return ""
+}
+
 func (cf *csFile) sec008HardcodedSecrets() []model.Finding {
 	sev := model.SeverityBlocker
 	if cf.isTest {
@@ -413,34 +437,11 @@ func (cf *csFile) sec008HardcodedSecrets() []model.Finding {
 		if reported[sl] {
 			continue
 		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
+		varName := cf.assignedTo(lit)
+		if problem := secrets.InCode(varName, val); problem != "" {
 			reported[sl] = true
-			out = append(out, cf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from IConfiguration / environment variables / Key Vault and rotate it if committed."))
-			continue
-		}
-		// Check parent variable_declarator or assignment_expression
-		var varName string
-		if vd := cf.ancestor(lit, "variable_declarator"); vd != nil {
-			if nn := cf.childByField(vd, "name"); nn != nil {
-				varName = cf.txt(nn)
-			}
-		} else if as := cf.ancestor(lit, "assignment_expression"); as != nil {
-			if ln := cf.childByField(as, "left"); ln != nil {
-				varName = cf.txt(ln)
-				if dot := strings.LastIndexByte(varName, '.'); dot >= 0 {
-					varName = varName[dot+1:]
-				}
-			}
-		}
-		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
-			reported[sl] = true
-			out = append(out, cf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", varName),
-				"Load credentials from IConfiguration, User Secrets, or a secret manager."))
+			out = append(out, cf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, lit, problem,
+				"Load the secret from IConfiguration, User Secrets or a secret manager, and rotate it if it was committed."))
 		}
 	}
 	return out
@@ -786,7 +787,7 @@ func (cf *csFile) checkPerformanceAndAI() []model.Finding {
 		if val == "" {
 			continue
 		}
-		if reCSPlaceholder.MatchString(val) || strings.Contains(strings.ToLower(val), "example.com") {
+		if lang.IsPlaceholderLiteral(val) {
 			out = append(out, cf.makeFinding("AOG-AI-005", "Placeholder literal",
 				model.CategoryAIDebris, model.SeverityMajor, lit,
 				fmt.Sprintf("Placeholder literal %q left in production code.", val),

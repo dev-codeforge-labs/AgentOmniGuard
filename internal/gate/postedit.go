@@ -3,10 +3,14 @@ package gate
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/cfgcheck"
@@ -16,12 +20,14 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/report"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
 
-const maxParallelFiles = 4
+const maxParallelChecks = 4
 
 // LoopHook lets Phase 7's LoopGuard post-process a GateResult (escalation/HALT/solution pickup).
 type LoopHook func(res model.GateResult, event model.HookEvent, touchedFiles map[string]string) model.GateResult
@@ -51,19 +57,19 @@ type PostEditGate struct {
 // Run records the edit, seeds EndOfTurnState on first edit, and executes the fast pipeline.
 func (g *PostEditGate) Run(ctx context.Context, event model.HookEvent) model.GateResult {
 	start := time.Now()
-	var notes []string
+	var unverified []string
 
 	tamperFindings := g.ConfigGuard.TamperFindings(event.SessionID)
 
 	tracked, err := g.Tracker.RecordAfterEdit(ctx, event)
 	if err != nil {
-		notes = append(notes, "Change tracking failed (see the log); this edit was not analyzed.")
-		return g.finalize(event, tamperFindings, nil, notes, nil, start)
+		unverified = append(unverified, "Change tracking failed (see the log); this edit was not analyzed.")
+		return g.finalize(event, tamperFindings, nil, unverified, nil, start)
 	}
 	g.seedEndOfTurnState(ctx, event.SessionID, tracked)
 
 	if g.Config != nil && !g.Config.FastGate.Enabled {
-		return g.finalize(event, tamperFindings, nil, notes, nil, start)
+		return g.finalize(event, tamperFindings, nil, unverified, nil, start)
 	}
 
 	repo, _ := project.Detect(g.Paths.ProjectRoot())
@@ -72,8 +78,8 @@ func (g *PostEditGate) Run(ctx context.Context, event model.HookEvent) model.Gat
 	for _, tf := range tracked {
 		touched[tf.RelPath] = tf.AbsPath
 		movedFrom := tf.Change.MovedFrom
-		if rel, err := filepath.Rel(g.Paths.ProjectRoot(), movedFrom); err == nil && filepath.IsAbs(movedFrom) {
-			movedFrom = filepath.ToSlash(rel)
+		if rel, ok := relpath.Within(g.Paths.ProjectRoot(), movedFrom); ok {
+			movedFrom = rel
 		}
 		files = append(files, FileUnderCheck{
 			AbsPath:      tf.AbsPath,
@@ -92,29 +98,31 @@ func (g *PostEditGate) Run(ctx context.Context, event model.HookEvent) model.Gat
 	runCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
-	findings, newSups, runNotes := RunFastPipeline(runCtx, g.Paths, g.Config, repo, g.registry(), files)
-	notes = append(notes, runNotes...)
+	findings, newSups, fastUnverified := RunFastPipeline(runCtx, g.Paths, g.Config, repo, g.registry(), files)
+	unverified = append(unverified, fastUnverified...)
 	findings = append(tamperFindings, findings...)
 
-	return g.finalize(event, findings, newSups, notes, touched, start)
+	return g.finalize(event, findings, newSups, unverified, touched, start)
 }
 
 func (g *PostEditGate) finalize(
 	event model.HookEvent,
 	allFindings []model.Finding,
 	newSups []model.Suppression,
-	notes []string,
+	unverified []string,
 	touched map[string]string,
 	start time.Time,
 ) model.GateResult {
 	blocking, advisory := PartitionPostEdit(allFindings, g.Config)
+	blocking, unsure := splitUnsureSyntaxErrors(blocking, g.Config)
+	advisory = append(unsure, advisory...)
 	verdict := DecideVerdict(model.GatePostEdit, blocking, advisory, nil, g.Config)
 	res := model.GateResult{
 		Gate:            model.GatePostEdit,
 		Verdict:         verdict,
 		Blocking:        blocking,
 		Advisory:        advisory,
-		Notes:           notes,
+		Unverified:      unverified,
 		NewSuppressions: newSups,
 		Elapsed:         time.Since(start),
 	}
@@ -186,10 +194,21 @@ func migrationApplied(ctx context.Context, git change.GitClient, relPath string,
 	return committed || err != nil
 }
 
-// RunFastPipeline executes file-local checks over files in parallel (max 4 workers)
-// respecting ctx deadline. When the budget runs out it returns at once with the files already
-// finished + a note (never blocks by itself). Analyzers cannot be interrupted, so one that is still
-// running is abandoned: it ends on its own or with the process, and its result is discarded.
+// fileCheck is one independent check of one file.
+type fileCheck struct {
+	file string
+	name string
+	run  func() (checkOutcome, error)
+}
+
+type checkOutcome struct {
+	findings []model.Finding
+	sups     []model.Suppression
+}
+
+// RunFastPipeline runs every file-local check of files in parallel (max 4 workers) until ctx ends.
+// It never blocks past that: a check that panics, takes too long or does not start in time loses
+// only its own result, and is named in unverified. What the others found is kept.
 func RunFastPipeline(
 	ctx context.Context,
 	paths state.Paths,
@@ -197,81 +216,68 @@ func RunFastPipeline(
 	repo project.Repository,
 	reg *lang.Registry,
 	files []FileUnderCheck,
-) (findings []model.Finding, newSups []model.Suppression, notes []string) {
-	if len(files) == 0 {
-		return nil, nil, nil
-	}
-	type fileOut struct {
-		idx      int
-		findings []model.Finding
-		sups     []model.Suppression
-		note     string
-	}
-
-	analyze := func(idx int, item FileUnderCheck) (out fileOut) {
-		// A panic in this goroutine is out of reach of cli.FailOpen and would kill the
-		// process with exit code 2, which Claude Code reads as BLOCK.
-		defer func() {
-			if r := recover(); r != nil {
-				out = fileOut{idx: idx, note: panicNote(item.RelPath, r)}
-			}
-		}()
-		fnd, sup, note := AnalyzeFileLocal(ctx, paths, cfg, repo, reg, item)
-		return fileOut{idx: idx, findings: fnd, sups: sup, note: note}
+) (findings []model.Finding, newSups []model.Suppression, unverified []string) {
+	var checks []fileCheck
+	for _, item := range files {
+		err := safe.Do(func() error {
+			planned, err := planFileChecks(ctx, paths, cfg, repo, reg, item)
+			checks = append(checks, planned...)
+			return err
+		})
+		if err != nil {
+			unverified = append(unverified, fmt.Sprintf("%s was not checked: %v", relpath.Slash(item.RelPath), err))
+		}
 	}
 
-	// Both channels have room for every file, so abandoned workers never block on them.
-	queue := make(chan int, len(files))
-	for i := range files {
+	type result struct {
+		out      checkOutcome
+		err      error
+		finished bool
+	}
+	results := make([]result, len(checks))
+	queue := make(chan int, len(checks))
+	for i := range checks {
 		queue <- i
 	}
 	close(queue)
-	done := make(chan fileOut, len(files))
-	for range min(maxParallelFiles, len(files)) {
-		go func() {
+	var workers sync.WaitGroup
+	for range min(maxParallelChecks, len(checks)) {
+		workers.Go(func() {
 			for i := range queue {
 				if ctx.Err() != nil {
 					return
 				}
-				done <- analyze(i, files[i])
+				checkCtx, cancel := context.WithTimeout(ctx, maxCheckTime)
+				out, err := bounded(checkCtx, 0, checks[i].run)
+				cancel()
+				// Out of time together with the whole gate: reported below, once for all the files.
+				ranOut := ctx.Err() != nil && errors.Is(err, ctx.Err())
+				results[i] = result{out: out, err: err, finished: !ranOut}
 			}
-		}()
+		})
 	}
-
-	results := make([]fileOut, len(files))
-	finished := make([]bool, len(files))
-	for pending := len(files); pending > 0 && ctx.Err() == nil; {
-		select {
-		case r := <-done:
-			results[r.idx], finished[r.idx] = r, true
-			pending--
-		case <-ctx.Done():
-		}
-	}
-	for drained := false; !drained; { // results that arrived together with the deadline
-		select {
-		case r := <-done:
-			results[r.idx], finished[r.idx] = r, true
-		default:
-			drained = true
-		}
-	}
+	workers.Wait()
 
 	var skipped []string
 	for i, r := range results {
-		if !finished[i] {
-			skipped = append(skipped, filepath.ToSlash(files[i].RelPath))
+		c := checks[i]
+		switch {
+		case !r.finished:
+			if !slices.Contains(skipped, c.file) {
+				skipped = append(skipped, c.file)
+			}
+		case errors.Is(r.err, context.DeadlineExceeded):
+			unverified = append(unverified, fmt.Sprintf("The %s check of %s was stopped after %s.", c.name, c.file, maxCheckTime))
+		case r.err != nil:
+			unverified = append(unverified, fmt.Sprintf("The %s check of %s failed: %v", c.name, c.file, r.err))
 		}
-		findings = append(findings, r.findings...)
-		newSups = append(newSups, r.sups...)
-		if r.note != "" {
-			notes = append(notes, r.note)
-		}
+		findings = append(findings, r.out.findings...)
+		newSups = append(newSups, r.out.sups...)
 	}
 	if len(skipped) > 0 {
-		notes = append(notes, "Some checks were skipped: time budget exhausted (fast gate). Not checked: "+listSome(skipped, 5)+".")
+		unverified = append(unverified, "The time budget ran out before every check finished. Not fully checked: "+listSome(skipped, 5)+".")
 	}
-	return findings, newSups, notes
+	return findings, dedupSuppressions(newSups), unverified
 }
 
 func listSome(names []string, limit int) string {
@@ -281,154 +287,125 @@ func listSome(names []string, limit int) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(names[:limit], ", "), len(names)-limit)
 }
 
-func panicNote(relPath string, r any) string {
-	return fmt.Sprintf("Internal error while analyzing %s; its checks were skipped: %v", filepath.ToSlash(relPath), r)
-}
-
-// AnalyzeFileLocal runs all applicable file-local checks (cross-language + matching lang.Analyzers)
-// scoped against item.BaselineText.
-func AnalyzeFileLocal(
+// planFileChecks lists the checks that apply to item: the cross-language ones and those of the
+// matching lang.Analyzers. Except for the diff-based ones, they report only what the session added
+// to item.BaselineText.
+func planFileChecks(
 	ctx context.Context,
 	paths state.Paths,
 	cfg *config.Config,
 	repo project.Repository,
 	reg *lang.Registry,
 	item FileUnderCheck,
-) (findings []model.Finding, newSups []model.Suppression, note string) {
-	rel := filepath.ToSlash(item.RelPath)
+) ([]fileCheck, error) {
+	rel := relpath.Slash(item.RelPath)
 	if cfg != nil && change.IsExcluded(paths.ProjectRoot(), cfg.Exclude, rel) {
-		return nil, nil, ""
+		return nil, nil
 	}
-
 	var curBytes []byte
 	if !item.Deleted {
 		var err error
-		curBytes, err = os.ReadFile(item.AbsPath)
-		if err != nil {
-			return nil, nil, fmt.Sprintf("Could not read %s: %v", rel, err)
+		if curBytes, err = os.ReadFile(item.AbsPath); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, nil // deleted since the edit; END_OF_TURN judges the deletion
+			}
+			return nil, err
 		}
 	}
 	curText := string(curBytes)
 
-	// 1. Database migration checks (Flyway / Liquibase — also run on deletes/renames).
-	if db.IsMigrationPath(rel) || (item.MovedFrom != "" && db.IsMigrationPath(item.MovedFrom)) {
-		siblings := listSiblingFiles(filepath.Dir(item.AbsPath), paths.ProjectRoot())
-		migFindings := db.CheckMigration(db.MigrationContext{
-			RelPath:      rel,
-			MovedFrom:    item.MovedFrom,
-			BaselineText: item.BaselineText,
-			CurrentText:  curText,
-			Deleted:      item.Deleted,
-			Applied:      item.Applied,
-			SiblingPaths: siblings,
+	var checks []fileCheck
+	add := func(name string, run func() (checkOutcome, error)) {
+		checks = append(checks, fileCheck{file: rel, name: name, run: run})
+	}
+	addScoped := func(name, id string, fn func(p, content string) ([]model.Finding, error)) {
+		add(name, func() (checkOutcome, error) {
+			scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{id: id, fn: fn}, rel, item.BaselineText, curText)
+			return checkOutcome{scoped.Findings, scoped.NewSuppressions}, err
 		})
-		findings = append(findings, change.ApplyConfigPolicy(migFindings, cfg)...)
 	}
 
-	// 2. Determine deepest stack and matching language analyzers.
+	// 1. Database migrations (Flyway / Liquibase), also when one is deleted or renamed.
+	if db.IsMigrationPath(rel) || (item.MovedFrom != "" && db.IsMigrationPath(item.MovedFrom)) {
+		add("migration", func() (checkOutcome, error) {
+			found := db.CheckMigration(db.MigrationContext{
+				RelPath:      rel,
+				MovedFrom:    item.MovedFrom,
+				BaselineText: item.BaselineText,
+				CurrentText:  curText,
+				Deleted:      item.Deleted,
+				Applied:      item.Applied,
+				SiblingPaths: listSiblingFiles(filepath.Dir(item.AbsPath), paths.ProjectRoot()),
+			})
+			return checkOutcome{findings: change.ApplyConfigPolicy(found, cfg)}, nil
+		})
+	}
+
+	// 2. The deepest stack decides which language analyzers apply.
 	var primaryStack *project.Stack
 	if stacks := repo.StacksForFile(rel); len(stacks) > 0 {
 		s := stacks[0]
 		primaryStack = &s
 	}
-	var matchedAnalyzers []lang.Analyzer
+	var analyzers []lang.Analyzer
 	if reg != nil {
-		matchedAnalyzers = reg.AnalyzersForFile(rel, primaryStack, cfg)
+		analyzers = reg.AnalyzersForFile(rel, primaryStack, cfg)
 	}
-
-	isTest := inferTestFile(rel, primaryStack, matchedAnalyzers)
-
-	// 3. Diff-based language checks (e.g. test-integrity — runs even on deleted test files!).
-	for _, az := range matchedAnalyzers {
-		fc := lang.FileContext{
+	isTest := inferTestFile(rel, primaryStack, analyzers)
+	fileContext := func(az lang.Analyzer, relPath string, content []byte) lang.FileContext {
+		return lang.FileContext{
 			ProjectRoot: paths.ProjectRoot(),
-			RelPath:     rel,
+			RelPath:     relPath,
 			AbsPath:     item.AbsPath,
 			Language:    az.ID(),
 			IsTest:      isTest,
-			Content:     curBytes,
+			Content:     content,
 			Baseline:    []byte(item.BaselineText),
 			Deleted:     item.Deleted,
 			MovedFrom:   item.MovedFrom,
 			Stack:       primaryStack,
 			Config:      cfg,
 		}
-		if diffFindings, err := az.AnalyzeDiff(ctx, fc); err == nil {
-			findings = append(findings, change.ApplyConfigPolicy(diffFindings, cfg)...)
-		}
 	}
 
+	// 3. Checks of the change itself (test integrity), also on deleted test files.
+	for _, az := range analyzers {
+		add(string(az.ID())+" change", func() (checkOutcome, error) {
+			found, err := az.AnalyzeDiff(ctx, fileContext(az, rel, curBytes))
+			return checkOutcome{findings: change.ApplyConfigPolicy(found, cfg)}, err
+		})
+	}
 	if item.Deleted {
-		return findings, newSups, ""
+		return checks, nil
 	}
 
-	// 4. Configuration file secret checks (AOG-CFG-001) scoped to session additions.
+	// 4. Secrets in configuration files (AOG-CFG-001).
 	if cfgcheck.IsConfigFile(rel) {
-		scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{
-			id: "cfg-secrets-v1",
-			fn: func(p, content string) ([]model.Finding, error) {
-				return cfgcheck.CheckConfigSecrets(p, content), nil
-			},
-		}, rel, item.BaselineText, curText)
-		if err == nil {
-			findings = append(findings, scoped.Findings...)
-			newSups = append(newSups, scoped.NewSuppressions...)
-		}
-		return findings, newSups, ""
+		addScoped("configuration secrets", "cfg-secrets-v1", func(p, content string) ([]model.Finding, error) {
+			return cfgcheck.CheckConfigSecrets(p, content), nil
+		})
+		return checks, nil
 	}
 
-	// 5. Hard-coded host check (AOG-CFG-003) on production code.
+	// 5. Hard-coded hosts (AOG-CFG-003) in production code.
 	if !isTest {
-		if scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{
-			id: "cfg-hosts-v1",
-			fn: func(p, content string) ([]model.Finding, error) {
-				return cfgcheck.CheckHardcodedHosts(p, content, false), nil
-			},
-		}, rel, item.BaselineText, curText); err == nil {
-			findings = append(findings, scoped.Findings...)
-			newSups = append(newSups, scoped.NewSuppressions...)
-		}
+		addScoped("hard-coded host", "cfg-hosts-v1", func(p, content string) ([]model.Finding, error) {
+			return cfgcheck.CheckHardcodedHosts(p, content, false), nil
+		})
 	}
 
-	// 6. Registered language analyzers (AST / framework rules) scoped to session additions.
-	if len(matchedAnalyzers) > 0 {
-		for _, az := range matchedAnalyzers {
-			az := az
-			scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{
-				id: "lang-" + string(az.ID()) + "-v2",
-				fn: func(p, content string) ([]model.Finding, error) {
-					return az.AnalyzeFile(ctx, lang.FileContext{
-						ProjectRoot: paths.ProjectRoot(),
-						RelPath:     p,
-						AbsPath:     item.AbsPath,
-						Language:    az.ID(),
-						IsTest:      isTest,
-						Content:     []byte(content),
-						Baseline:    []byte(item.BaselineText),
-						Stack:       primaryStack,
-						Config:      cfg,
-					})
-				},
-			}, rel, item.BaselineText, curText)
-			if err == nil {
-				findings = append(findings, scoped.Findings...)
-				newSups = append(newSups, scoped.NewSuppressions...)
-			}
-		}
-	} else {
-		// Fallback generic known-format secret scan for files with no dedicated analyzer yet.
-		if scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{
-			id: "generic-secrets-v1",
-			fn: func(p, content string) ([]model.Finding, error) {
-				return scanGenericSecrets(p, content, isTest), nil
-			},
-		}, rel, item.BaselineText, curText); err == nil {
-			findings = append(findings, scoped.Findings...)
-			newSups = append(newSups, scoped.NewSuppressions...)
-		}
+	// 6. Language analyzers or, for a file without any, the search for known secret formats.
+	for _, az := range analyzers {
+		addScoped(string(az.ID()), "lang-"+string(az.ID())+"-v2", func(p, content string) ([]model.Finding, error) {
+			return az.AnalyzeFile(ctx, fileContext(az, p, []byte(content)))
+		})
 	}
-
-	return findings, dedupSuppressions(newSups), ""
+	if len(analyzers) == 0 {
+		addScoped("secrets", "generic-secrets-v1", func(p, content string) ([]model.Finding, error) {
+			return scanGenericSecrets(p, content, isTest), nil
+		})
+	}
+	return checks, nil
 }
 
 type funcAnalyzer struct {
@@ -495,9 +472,8 @@ func listSiblingFiles(dir, projectRoot string) []string {
 		if e.IsDir() {
 			continue
 		}
-		full := filepath.Join(dir, e.Name())
-		if rel, err := filepath.Rel(projectRoot, full); err == nil {
-			out = append(out, filepath.ToSlash(rel))
+		if rel, ok := relpath.Within(projectRoot, filepath.Join(dir, e.Name())); ok {
+			out = append(out, rel)
 		}
 	}
 	return out

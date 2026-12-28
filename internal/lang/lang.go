@@ -35,9 +35,9 @@ type Analyzer interface {
 
 // BuildOutcome is returned by a stack's native compilation step.
 type BuildOutcome struct {
-	CompileOK bool
-	Findings  []model.Finding
-	Notes     []string
+	CompileOK  bool
+	Findings   []model.Finding
+	Unverified []string // what could not be checked and why; it is shown to the user
 }
 
 // TestOptions controls affected-test execution during END_OF_TURN.
@@ -49,8 +49,8 @@ type TestOptions struct {
 
 // TestOutcome is returned by a stack's native test runner.
 type TestOutcome struct {
-	Findings []model.Finding
-	Notes    []string
+	Findings   []model.Finding
+	Unverified []string // what could not be checked and why; it is shown to the user
 }
 
 // BuildRunner invokes native compilation and affected tests for one stack during END_OF_TURN.
@@ -77,6 +77,7 @@ type DeepRequest struct {
 }
 
 // DeepAnalyzer runs cross-file checks during END_OF_TURN (OSV, API/HTTP contracts, config keys, optional linters).
+// Besides the findings, Analyze returns what it could not check and why, which is shown to the user.
 type DeepAnalyzer interface {
 	Name() string
 	Analyze(ctx context.Context, req DeepRequest) ([]model.Finding, []string, error)

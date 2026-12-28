@@ -52,13 +52,6 @@ func newDefaultRegistry() *Registry {
 	return r
 }
 
-// Register adds or updates a rule's metadata.
-func (r *Registry) Register(m Meta) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.rules[m.ID] = m
-}
-
 // RegisterAll registers multiple rule metadata entries.
 func (r *Registry) RegisterAll(metas ...Meta) {
 	r.mu.Lock()
@@ -66,14 +59,6 @@ func (r *Registry) RegisterAll(metas ...Meta) {
 	for _, m := range metas {
 		r.rules[m.ID] = m
 	}
-}
-
-// Get looks up a rule by ID.
-func (r *Registry) Get(id string) (Meta, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	m, ok := r.rules[id]
-	return m, ok
 }
 
 // Filter controls which rules List returns.

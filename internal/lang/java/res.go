@@ -102,14 +102,14 @@ func (jf *javaFile) res001HTTPClientWithoutTimeouts() []model.Finding {
 // AOG-RES-002: Unbounded wait (future.get(), thread.join(), latch.await(), semaphore.acquire(), queue.take()).
 func (jf *javaFile) res002UnboundedWait() []model.Finding {
 	waitTypes := map[string]map[string]bool{
-		"Future":            {"get": true},
-		"CompletableFuture": {"get": true, "join": true},
-		"Thread":            {"join": true},
-		"CountDownLatch":    {"await": true},
-		"CyclicBarrier":     {"await": true},
-		"Condition":         {"await": true},
-		"Semaphore":         {"acquire": true},
-		"BlockingQueue":     {"take": true},
+		"Future":              {"get": true},
+		"CompletableFuture":   {"get": true, "join": true},
+		"Thread":              {"join": true},
+		"CountDownLatch":      {"await": true},
+		"CyclicBarrier":       {"await": true},
+		"Condition":           {"await": true},
+		"Semaphore":           {"acquire": true},
+		"BlockingQueue":       {"take": true},
 		"LinkedBlockingQueue": {"take": true},
 		"ArrayBlockingQueue":  {"take": true},
 	}

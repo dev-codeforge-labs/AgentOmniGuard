@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 var globCache sync.Map // map[string]*regexp.Regexp
@@ -12,11 +14,11 @@ var globCache sync.Map // map[string]*regexp.Regexp
 // glob supporting "**/" (zero or more directories), "**" (anything), "*" (one
 // path segment), and "?" (one non-slash character).
 func MatchGlob(pattern, relPath string) bool {
-	pat := slashPath(strings.TrimSpace(pattern))
+	pat := relpath.Slash(strings.TrimSpace(pattern))
 	if pat == "" {
 		return false
 	}
-	p := slashPath(relPath)
+	p := relpath.Slash(relPath)
 	p = strings.TrimPrefix(p, "./")
 
 	re := compileGlob(pat)

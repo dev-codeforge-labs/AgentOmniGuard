@@ -43,13 +43,6 @@ func (af *ngTSFile) childByField(n *gotreesitter.Node, f string) *gotreesitter.N
 	return n.ChildByFieldName(f, af.tree.GLang)
 }
 
-func (af *ngTSFile) lineText(line int) string {
-	if line < 1 || line > len(af.lines) {
-		return ""
-	}
-	return strings.TrimSpace(af.lines[line-1])
-}
-
 func (af *ngTSFile) descendants(root *gotreesitter.Node, types ...string) []*gotreesitter.Node {
 	if root == nil {
 		return nil
@@ -265,21 +258,10 @@ func analyzeAngularTemplate(relPath string, content []byte, isTest bool) ([]mode
 	if isTest {
 		return nil, nil
 	}
-	var out []model.Finding
-
-	// Parse with pure-Go gotreesitter Angular grammar to catch template syntax errors.
-	tree, err := syntax.Parse(syntax.LangAngular, content)
-	if err == nil {
-		defer tree.Close()
-		if synFinding, hasErr := tree.SyntaxFinding(relPath); hasErr {
-			out = append(out, synFinding)
-		}
-	}
-
+	// Syntax errors are left to `ng build`: the grammar rejects a good part of valid templates.
 	src := string(content)
 	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
-	out = append(out, scanAngularTemplateText(relPath, lines, src, 0)...)
-	return out, nil
+	return scanAngularTemplateText(relPath, lines, src, 0), nil
 }
 
 func scanAngularTemplateText(relPath string, fileLines []string, tpl string, lineOffset int) []model.Finding {

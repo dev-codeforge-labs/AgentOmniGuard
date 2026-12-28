@@ -309,3 +309,14 @@ func TestPackageJSONRangesAreKept(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedJSTestIsLocatedFromItsStackTrace(t *testing.T) {
+	const trace = "AssertionError: expected -1 to be 5\\n    at helper (/repo/svc/src/util.ts:9:1)\\n    at "
+	for _, frame := range []string{"/repo/svc/src/a.test.ts:5:21", "Object.<anonymous> (/repo/svc/src/a.test.ts:5:21)", "file:///repo/svc/src/a.test.ts:5:21"} {
+		data := `{"testResults":[{"name":"/repo/svc/src/a.test.ts","status":"failed","assertionResults":[{"status":"failed","title":"adds","failureMessages":["` + trace + frame + `"]}]}]}`
+		f := ParseVitestJestJSON([]byte(data), "/repo/svc", "svc", "vitest")
+		if len(f) != 1 || f[0].File != "svc/src/a.test.ts" || f[0].Line != 5 || f[0].Column != 21 {
+			t.Errorf("%s: got %+v", frame, f)
+		}
+	}
+}

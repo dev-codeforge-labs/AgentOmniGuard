@@ -11,6 +11,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
@@ -118,10 +119,8 @@ func (gf *goFile) hasImport(pkgPath string) bool {
 // --- Security rules (AOG-SEC-001, 002, 005, 006, 007, 008, 010) ---
 
 var (
-	reGoSecretName  = regexp.MustCompile(`(?i)(token|password|passwd|pwd|secret|salt|nonce|otp|session|api[_-]?key|access[_-]?key|private[_-]?key|credential)`)
-	reGoPlaceholder = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
-	reGoHardHost    = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|rediss|amqp|amqps|mongodb|postgres|postgresql|mysql)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b`)
-	reGoTodoImpl    = regexp.MustCompile(`(?i)\btodo:?\s*(implement|add|complete|finish|write)\b`)
+	reGoHardHost = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|rediss|amqp|amqps|mongodb|postgres|postgresql|mysql)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b`)
+	reGoTodoImpl = regexp.MustCompile(`(?i)\btodo:?\s*(implement|add|complete|finish|write)\b`)
 )
 
 func (gf *goFile) checkSecurity() []model.Finding {
@@ -239,12 +238,12 @@ func (gf *goFile) checkSecurity() []model.Finding {
 
 			// AOG-SEC-006: math/rand used in secret-shaped function or assignment
 			if usesMathRand {
-				fnIsSecret := reGoSecretName.MatchString(node.Name.Name)
+				fnIsSecret := secrets.NeedsStrongRandom(node.Name.Name)
 				ast.Inspect(node.Body, func(sub ast.Node) bool {
 					switch s := sub.(type) {
 					case *ast.AssignStmt:
 						for i, lhs := range s.Lhs {
-							if i < len(s.Rhs) && reGoSecretName.MatchString(gf.nodeText(lhs)) && containsMathRandCall(s.Rhs[i], gf.imports) {
+							if i < len(s.Rhs) && secrets.NeedsStrongRandom(gf.nodeText(lhs)) && containsMathRandCall(s.Rhs[i], gf.imports) {
 								out = append(out, gf.makeFinding("AOG-SEC-006", "Predictable randomness for secrets",
 									model.CategorySecurity, model.SeverityMajor, s,
 									fmt.Sprintf("Secret-shaped variable '%s' uses math/rand instead of crypto/rand.", gf.nodeText(lhs)),
@@ -317,20 +316,10 @@ func (gf *goFile) sec008HardcodedSecrets() []model.Finding {
 		if reportedLines[line] {
 			return
 		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
+		if problem := secrets.InCode(varName, val); problem != "" {
 			reportedLines[line] = true
-			out = append(out, gf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, reportNode,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from an environment variable or secret manager and rotate it if committed."))
-			return
-		}
-		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
-			reportedLines[line] = true
-			out = append(out, gf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, reportNode,
-				fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", varName),
-				"Read credentials from environment/configuration or a secret manager."))
+			out = append(out, gf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, reportNode, problem,
+				"Load the secret from an environment variable or a secret manager, and rotate it if it was committed."))
 		}
 	}
 
@@ -645,7 +634,7 @@ func (gf *goFile) checkAIDebrisAndConfig() []model.Finding {
 				if s.Kind == token.STRING {
 					if val, err := strconv.Unquote(s.Value); err == nil {
 						t := strings.TrimSpace(val)
-						if reGoPlaceholder.MatchString(t) || strings.Contains(strings.ToLower(t), "example.com") {
+						if lang.IsPlaceholderLiteral(t) {
 							out = append(out, gf.makeFinding("AOG-AI-005", "Placeholder literal",
 								model.CategoryAIDebris, model.SeverityMajor, s,
 								fmt.Sprintf("Placeholder literal %q left in production code.", t),
@@ -795,7 +784,7 @@ func findSecretIdentInExpr(e ast.Expr) string {
 		if found != "" {
 			return false
 		}
-		if id, ok := n.(*ast.Ident); ok && secrets.LooksLikeSecretName(id.Name) {
+		if id, ok := n.(*ast.Ident); ok && secrets.NamesSecretHolder(id.Name) {
 			found = id.Name
 			return false
 		}

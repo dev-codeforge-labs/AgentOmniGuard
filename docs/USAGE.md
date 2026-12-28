@@ -26,7 +26,7 @@ Global flags:
 | `state clear [--session <id> \| --all]` | Resets `.agentomniguard/` session ledgers, baselines, and loop counters. |
 | `baseline reset [--session <id>]` | Re-snapshots current file contents as the new baseline. |
 
-Exit codes of `check`: `0` nothing blocks, `1` blocking findings, `2` wrong options or paths, `3` invalid configuration, `4` the uncommitted changes cannot be listed (for example, outside a git repository without naming files), `5` internal error. The `Notes` of the report list anything that could not be checked.
+Exit codes of `check`: `0` nothing blocks, `1` blocking findings, `2` wrong options or paths, `3` invalid configuration, `4` the uncommitted changes cannot be listed (for example, outside a git repository without naming files), `5` internal error. A run that could not check everything says so: the verdict reads `PASS, NOT FULLY VERIFIED` or `NOT VERIFIED - nothing was checked`, and the reasons are under `Not verified` (`unverified` in JSON). The exit code does not change.
 
 ## Environment Variables
 
@@ -137,8 +137,12 @@ Folders named `bin` and `build` are skipped only when a build tool writes them, 
 
 ## Verdicts & Gate Policy
 
-- **`POST_EDIT` (fast gate)**: blocks only on high-precision findings (`BLOCKER`, syntax errors `AOG-SYN-001`, and serious test weakening). Everything else is advisory so in-progress edits are not interrupted.
+- **`POST_EDIT` (fast gate)**: blocks only on high-precision findings (`BLOCKER`, syntax errors `AOG-SYN-001` in Go and JavaScript, and serious test weakening). Everything else is advisory so in-progress edits are not interrupted.
 - **`END_OF_TURN` (full gate)**: real compiler errors, failing affected tests, and `CRITICAL` / `BLOCKER` findings block the turn; `MAJOR` and `INFO` are summarized.
+
+Whatever could not be checked (a compiler or test runner that is not installed, a step that ran out of time, a file that one of the rules could not process) never counts as verified. The hooks tell you so in one line at the end of the turn, `AgentOmniGuard did not verify everything: ...`, whatever the verdict, and write the whole list to `.agentomniguard/logs`. It never blocks the agent.
+
+Syntax errors come from embedded grammars, which can lag behind the newest syntax of a language. So after an edit, a syntax error in Java, C#, Python, Rust or TypeScript is only advice (unless `fastGate.compileErrors` is `block`), and at the end of the turn the real compiler has the last word: if it accepts the file, the finding is dropped and the file is listed as not fully verified. Angular templates are only checked by `ng build`.
 
 ## Inline Suppressions
 

@@ -3,7 +3,6 @@ package rust
 import (
 	"bufio"
 	"context"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -36,43 +35,16 @@ func NewDeepAnalyzer(r proc.Runner) *DeepAnalyzer {
 func (*DeepAnalyzer) Name() string { return "rust-crates-osv-clippy" }
 
 func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
 
-	// 1. Cargo.toml dependency diff + OSV (crates.io)
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
-	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		if !strings.EqualFold(filepath.Base(rel), "Cargo.toml") {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseDeps := ParseCargoToml([]byte(req.Baselines[rel]))
-		curDeps := ParseCargoToml(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
-		findings = append(findings, diffF...)
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvF...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-
-	// 2. Optional `cargo clippy --message-format=json`
+	// Optional `cargo clippy --message-format=json`
 	if req.Config != nil && req.Config.Linters.External && a.Runner != nil {
 		if tool, ok := project.LocateTool("cargo", req.Env, runtime.GOOS == "windows"); ok {
 			for _, st := range req.Repo.AffectedStacks(req.ChangedFiles) {
@@ -82,14 +54,23 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 				args := append([]string{}, tool.Command...)
 				args = append(args, "clippy", "--all-targets", "--message-format=json")
 				res, err := a.Runner.Run(ctx, proc.Request{Command: args, Dir: st.AbsRoot, Timeout: 30 * time.Second})
-				if err == nil && !res.TimedOut {
+				if problem := lang.RunProblem("cargo clippy", res, err); problem != "" {
+					unverified = append(unverified, problem)
+				} else {
 					findings = append(findings, ParseCargoJSONDiagnostics(res.Output, st.RelRoot, "clippy", true)...)
 				}
 			}
 		}
 	}
 
-	return findings, notes, nil
+	return findings, unverified, nil
+}
+
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	if !strings.EqualFold(filepath.Base(rel), "Cargo.toml") {
+		return nil, false
+	}
+	return ParseCargoToml(data), true
 }
 
 // --- Cargo.toml dependency parser ---

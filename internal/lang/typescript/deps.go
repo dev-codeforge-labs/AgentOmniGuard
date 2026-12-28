@@ -17,6 +17,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // DeepAnalyzer runs END_OF_TURN TypeScript/JS checks:
@@ -38,50 +39,23 @@ func NewDeepAnalyzer(r proc.Runner) *DeepAnalyzer {
 func (*DeepAnalyzer) Name() string { return "typescript-npm-osv-eslint" }
 
 func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
 
-	// 1. package.json dependency diff + OSV (npm)
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
-	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		if !strings.EqualFold(filepath.Base(rel), "package.json") {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseDeps := ParsePackageJSON([]byte(req.Baselines[rel]))
-		curDeps := ParsePackageJSON(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
-		findings = append(findings, diffF...)
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvF...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-
-	// 2. Optional `eslint -f json` when external linters are enabled
+	// Optional `eslint -f json` when external linters are enabled
 	if req.Config != nil && req.Config.Linters.External && a.Runner != nil {
 		isWin := runtime.GOOS == "windows"
 		for _, st := range req.Repo.AffectedStacks(req.ChangedFiles) {
 			if st.Kind != project.StackTypeScript {
 				continue
 			}
-			eslintCmd, ok := locateNodeBin(st.AbsRoot, "eslint", req.Env, isWin)
+			eslintCmd, ok := lang.LocateNodeBin(st.AbsRoot, "eslint", req.Env, isWin)
 			if !ok {
 				continue
 			}
@@ -90,7 +64,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 				if !isTSJSCodeFile(f) {
 					continue
 				}
-				rel := stripStackRelPrefix(f, st.RelRoot)
+				rel := relpath.InStack(st.RelRoot, f)
 				abs := filepath.Join(st.AbsRoot, filepath.FromSlash(rel))
 				if info, err := os.Stat(abs); err == nil && !info.IsDir() {
 					targets = append(targets, rel)
@@ -103,13 +77,22 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 			args = append(args, "-f", "json")
 			args = append(args, targets...)
 			res, err := a.Runner.Run(ctx, proc.Request{Command: args, Dir: st.AbsRoot, Timeout: 25 * time.Second})
-			if err == nil && !res.TimedOut {
+			if problem := lang.RunProblem("eslint", res, err); problem != "" {
+				unverified = append(unverified, problem)
+			} else {
 				findings = append(findings, ParseESLintJSON([]byte(res.Output), st.AbsRoot, st.RelRoot)...)
 			}
 		}
 	}
 
-	return findings, notes, nil
+	return findings, unverified, nil
+}
+
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	if !strings.EqualFold(filepath.Base(rel), "package.json") {
+		return nil, false
+	}
+	return ParsePackageJSON(data), true
 }
 
 // --- package.json parser ---
@@ -210,7 +193,7 @@ func ParseESLintJSON(data []byte, stackAbsRoot, stackRelRoot string) []model.Fin
 	}
 	var out []model.Finding
 	for _, fr := range results {
-		file := normalizeTSPath(fr.FilePath, stackAbsRoot, stackRelRoot)
+		file := relpath.FromTool(fr.FilePath, stackAbsRoot, stackRelRoot)
 		for _, m := range fr.Messages {
 			if m.Severity < 2 && m.RuleID == "" {
 				continue

@@ -15,6 +15,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 )
 
 const (
@@ -160,7 +161,9 @@ func (c *HTTPOsvClient) QueryBatch(ctx context.Context, deps []Dependency) (map[
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			var full osvQueryResp
-			err := c.post(ctx, strings.TrimSuffix(endpoint, "batch"), newOSVQuery(deps[i]), &full)
+			err := safe.Do(func() error {
+				return c.post(ctx, strings.TrimSuffix(endpoint, "batch"), newOSVQuery(deps[i]), &full)
+			})
 			if err != nil || len(full.Vulns) == 0 {
 				for _, v := range res.Vulns {
 					found[i] = append(found[i], Vulnerability{
