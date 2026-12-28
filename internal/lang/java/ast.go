@@ -25,6 +25,7 @@ type javaFile struct {
 	pkg      string
 	imports  []importDecl
 	comments []commentNode
+	index    *treeIndex // built by the first descendantsOfType call
 }
 
 type importDecl struct {
@@ -169,25 +170,13 @@ func (jf *javaFile) descendantsOfType(root *gotreesitter.Node, types ...string) 
 	if root == nil {
 		return nil
 	}
-	want := make(map[string]bool, len(types))
-	for _, t := range types {
-		want[t] = true
+	if jf.index == nil {
+		jf.index = newTreeIndex(jf.tree.Root(), jf.nodeType)
 	}
-	var out []*gotreesitter.Node
-	var walk func(n *gotreesitter.Node)
-	walk = func(n *gotreesitter.Node) {
-		if n == nil {
-			return
-		}
-		if want[jf.nodeType(n)] {
-			out = append(out, n)
-		}
-		for i := 0; i < n.ChildCount(); i++ {
-			walk(n.Child(i))
-		}
+	if out, known := jf.index.descendants(root, types); known {
+		return out
 	}
-	walk(root)
-	return out
+	return newTreeIndex(root, jf.nodeType).all(types)
 }
 
 func (jf *javaFile) ancestorOfType(n *gotreesitter.Node, types ...string) *gotreesitter.Node {

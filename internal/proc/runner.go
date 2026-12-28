@@ -66,13 +66,12 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 		defer cancel()
 	}
 
-	cmd := exec.Command(req.Command[0], req.Command[1:]...)
+	cmd := newCommand(req.Command)
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
 	}
 	cmd.Env = buildEnv(req.Env)
 	cmd.Stdin = req.Stdin
-	configureProcessTree(cmd)
 
 	buf := newTailBuffer(maxBytes)
 	var writers []io.Writer

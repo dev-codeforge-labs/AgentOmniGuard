@@ -1,7 +1,6 @@
 package angular
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -54,9 +53,6 @@ func locateNgBin(stackAbsRoot string, env map[string]string, isWindows bool) ([]
 		for _, ext := range []string{".cmd", ".exe", ".bat"} {
 			p := filepath.Join(binDir, "ng"+ext)
 			if info, err := os.Stat(p); err == nil && !info.IsDir() {
-				if ext == ".cmd" || ext == ".bat" {
-					return []string{"cmd", "/c", p}, true
-				}
 				return []string{p}, true
 			}
 		}
@@ -154,6 +150,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	}
 
 	findings := ParseNgTestOutput(res.Output, stack.RelRoot)
+	if len(findings) == 0 { // no test ran: the specs themselves may not compile
+		findings = ParseNgBuildOutput(res.Output, stack.AbsRoot, stack.RelRoot)
+	}
 	if len(findings) == 0 {
 		file := relOrDefault(stack.RelRoot, "angular.json")
 		if len(selected) > 0 {
@@ -270,9 +269,16 @@ func collectAngularSpecs(absRoot string) []string {
 // --- ng build & ng test parsers ---
 
 var (
-	// Angular/esbuild: X [ERROR] TS2322: ... or Error: src/app/app.component.html:5:3 - error NG8001: ...
+	// webpack builder: Error: src/app/app.component.html:5:3 - error NG8001: ...
 	reNgDashErr  = regexp.MustCompile(`^(?:Error:\s+)?(.+?):(\d+):(\d+)\s*-\s*error\s+((?:TS|NG)\d+):\s*(.+)$`)
 	reNgParenErr = regexp.MustCompile(`^(.+?)\((\d+),(\d+)\):\s*error\s+((?:TS|NG)\d+):\s*(.+)$`)
+	// esbuild builder (default since Angular 17): the message, a blank line and then the location.
+	//   X [ERROR] TS2322: Type 'string' is not assignable to type 'number'. [plugin angular-compiler]
+	//       src/app/app.ts:4:2:
+	reNgEsbuildMsg    = regexp.MustCompile(`^(?:\S\s+)?\[(ERROR|WARNING)\]\s+(.+)$`)
+	reNgEsbuildLoc    = regexp.MustCompile(`^\s+(\S.*?):(\d+):(\d+):$`)
+	reNgEsbuildPlugin = regexp.MustCompile(`\s*\[plugin [^\]]+\]$`)
+	reANSI            = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	// Karma/Jasmine failure line: Chrome Headless ... FAILED\n\tExpected ...
 	reKarmaFail = regexp.MustCompile(`(?m)^(.+?)\s+FAILED\s*$`)
 	reSpecLoc   = regexp.MustCompile(`([^\s(]+\.spec\.ts):(\d+):(\d+)`)
@@ -280,10 +286,48 @@ var (
 
 // ParseNgBuildOutput parses TypeScript (TS*) and Angular template (NG*) compiler errors from `ng build`.
 func ParseNgBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Finding {
-	scanner := bufio.NewScanner(strings.NewReader(output))
 	var out []model.Finding
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	add := func(rawPath string, line, col int, msg string) {
+		file := normalizeNgPath(rawPath, stackAbsRoot, stackRelRoot)
+		out = append(out, model.Finding{
+			RuleID:      "AOG-COMP-001",
+			Title:       "Angular compilation error",
+			Category:    model.CategoryCompilation,
+			Severity:    model.SeverityBlocker,
+			Engine:      "ng",
+			Language:    "angular",
+			File:        file,
+			Line:        line,
+			Column:      col,
+			Message:     msg,
+			Remediation: "Fix the Angular / TypeScript compiler error reported by ng build.",
+			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, msg),
+		})
+	}
+	pending := "" // esbuild error still waiting for its location
+	flush := func() {
+		if pending != "" {
+			add("angular.json", 0, 0, pending)
+			pending = ""
+		}
+	}
+	for _, raw := range strings.Split(reANSI.ReplaceAllString(output, ""), "\n") {
+		raw = strings.TrimRight(raw, " \t\r")
+		line := strings.TrimSpace(raw)
+		if m := reNgEsbuildMsg.FindStringSubmatch(line); m != nil {
+			flush()
+			if m[1] == "ERROR" {
+				pending = reNgEsbuildPlugin.ReplaceAllString(m[2], "")
+			}
+			continue
+		}
+		if m := reNgEsbuildLoc.FindStringSubmatch(raw); m != nil && pending != "" {
+			ln, _ := strconv.Atoi(m[2])
+			col, _ := strconv.Atoi(m[3])
+			add(m[1], max(ln, 1), col+1, pending) // columns start at 0; so does the first template line
+			pending = ""
+			continue
+		}
 		var m []string
 		if mm := reNgDashErr.FindStringSubmatch(line); mm != nil {
 			m = mm
@@ -293,24 +337,10 @@ func ParseNgBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Findi
 		if m != nil {
 			ln, _ := strconv.Atoi(m[2])
 			col, _ := strconv.Atoi(m[3])
-			msg := fmt.Sprintf("%s: %s", m[4], strings.TrimSpace(m[5]))
-			file := normalizeNgPath(m[1], stackAbsRoot, stackRelRoot)
-			out = append(out, model.Finding{
-				RuleID:      "AOG-COMP-001",
-				Title:       "Angular compilation error",
-				Category:    model.CategoryCompilation,
-				Severity:    model.SeverityBlocker,
-				Engine:      "ng",
-				Language:    "angular",
-				File:        file,
-				Line:        ln,
-				Column:      col,
-				Message:     msg,
-				Remediation: "Fix the Angular / TypeScript compiler error reported by ng build.",
-				Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, msg),
-			})
+			add(m[1], ln, col, fmt.Sprintf("%s: %s", m[4], strings.TrimSpace(m[5])))
 		}
 	}
+	flush()
 	return out
 }
 
@@ -371,9 +401,9 @@ func ParseNgTestOutput(output, stackRelRoot string) []model.Finding {
 }
 
 func summarizeNgFailure(out string) string {
-	for _, l := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+	for _, l := range strings.Split(reANSI.ReplaceAllString(out, ""), "\n") {
 		t := strings.TrimSpace(l)
-		if strings.Contains(t, "error NG") || strings.Contains(t, "error TS") || strings.Contains(t, "FAILED") {
+		if strings.Contains(t, "[ERROR]") || strings.Contains(t, "error NG") || strings.Contains(t, "error TS") || strings.Contains(t, "FAILED") {
 			return t
 		}
 	}

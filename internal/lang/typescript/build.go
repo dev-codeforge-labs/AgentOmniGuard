@@ -57,9 +57,6 @@ func locateNodeBin(stackAbsRoot, name string, env map[string]string, isWindows b
 		for _, ext := range []string{".cmd", ".exe", ".bat"} {
 			p := filepath.Join(binDir, name+ext)
 			if info, err := os.Stat(p); err == nil && !info.IsDir() {
-				if ext == ".cmd" || ext == ".bat" {
-					return []string{"cmd", "/c", p}, true
-				}
 				return []string{p}, true
 			}
 		}

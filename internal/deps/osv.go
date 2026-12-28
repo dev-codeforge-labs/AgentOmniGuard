@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
@@ -56,7 +59,7 @@ type OSVClient interface {
 	QueryBatch(ctx context.Context, deps []Dependency) (map[string][]Vulnerability, error)
 }
 
-// HTTPOsvClient queries https://api.osv.dev/v1/querybatch (coordinates only, never source code).
+// HTTPOsvClient queries https://api.osv.dev/v1/querybatch and /v1/query (coordinates only, never source code).
 type HTTPOsvClient struct {
 	Endpoint   string
 	HTTPClient *http.Client
@@ -87,41 +90,110 @@ type osvPackage struct {
 	Ecosystem string `json:"ecosystem"`
 }
 
+// osvBatchResp only says which queries have advisories: querybatch returns their id and
+// modification date, never the severity or the summary.
 type osvBatchResp struct {
 	Results []struct {
 		Vulns []struct {
-			ID       string `json:"id"`
-			Summary  string `json:"summary"`
-			Severity []struct {
-				Type  string `json:"type"`
-				Score string `json:"score"`
-			} `json:"severity"`
+			ID string `json:"id"`
 		} `json:"vulns"`
 	} `json:"results"`
 }
 
+type osvQueryResp struct {
+	Vulns []osvAdvisory `json:"vulns"`
+}
+
+type osvAdvisory struct {
+	ID       string   `json:"id"`
+	Aliases  []string `json:"aliases"`
+	Summary  string   `json:"summary"`
+	Details  string   `json:"details"`
+	Severity []struct {
+		Type  string `json:"type"`
+		Score string `json:"score"`
+	} `json:"severity"`
+	DatabaseSpecific struct {
+		Severity string `json:"severity"` // GitHub advisories: LOW | MODERATE | HIGH | CRITICAL
+	} `json:"database_specific"`
+}
+
+const (
+	maxOSVResponseBytes  = 32 << 20
+	maxParallelOSVLookup = 6
+)
+
+// QueryBatch asks once which deps have advisories, and then reads the full advisories of each one
+// that does. If that second step fails, the advisories are still reported, as MAJOR.
 func (c *HTTPOsvClient) QueryBatch(ctx context.Context, deps []Dependency) (map[string][]Vulnerability, error) {
 	if len(deps) == 0 {
 		return nil, nil
 	}
 	reqBody := osvBatchReq{Queries: make([]osvQuery, 0, len(deps))}
 	for _, d := range deps {
-		reqBody.Queries = append(reqBody.Queries, osvQuery{
-			Package: osvPackage{Name: d.Name, Ecosystem: d.Ecosystem},
-			Version: d.Version,
-		})
-	}
-	payload, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, err
+		reqBody.Queries = append(reqBody.Queries, newOSVQuery(d))
 	}
 	endpoint := c.Endpoint
 	if endpoint == "" {
 		endpoint = DefaultOSVURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
+	var parsed osvBatchResp
+	if err := c.post(ctx, endpoint, reqBody, &parsed); err != nil {
 		return nil, err
+	}
+
+	found := make([][]Vulnerability, len(deps))
+	slots := make(chan struct{}, maxParallelOSVLookup)
+	var wg sync.WaitGroup
+	for i, res := range parsed.Results {
+		if i >= len(deps) {
+			break
+		}
+		if len(res.Vulns) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			var full osvQueryResp
+			err := c.post(ctx, strings.TrimSuffix(endpoint, "batch"), newOSVQuery(deps[i]), &full)
+			if err != nil || len(full.Vulns) == 0 {
+				for _, v := range res.Vulns {
+					found[i] = append(found[i], Vulnerability{
+						ID: v.ID, Severity: model.SeverityMajor,
+						Summary: "OSV did not return its details; see https://osv.dev/" + v.ID,
+					})
+				}
+				return
+			}
+			found[i] = mergeAliases(full.Vulns)
+		}()
+	}
+	wg.Wait()
+
+	out := make(map[string][]Vulnerability)
+	for i, vulns := range found {
+		if len(vulns) > 0 {
+			out[deps[i].Name+"@"+deps[i].Version] = vulns
+		}
+	}
+	return out, nil
+}
+
+func newOSVQuery(d Dependency) osvQuery {
+	return osvQuery{Package: osvPackage{Name: d.Name, Ecosystem: d.Ecosystem}, Version: d.Version}
+}
+
+func (c *HTTPOsvClient) post(ctx context.Context, url string, body, into any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -131,43 +203,76 @@ func (c *HTTPOsvClient) QueryBatch(ctx context.Context, deps []Dependency) (map[
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("OSV API returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("OSV API returned HTTP %d", resp.StatusCode)
 	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxOSVResponseBytes)).Decode(into)
+}
 
-	var parsed osvBatchResp
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, err
+// mergeAliases converts advisories, keeping one per vulnerability. The same one is often published
+// by several databases (GO-2023-1988 and GHSA-2wrh-6pvc-2jm9), and only some give its severity.
+func mergeAliases(advisories []osvAdvisory) []Vulnerability {
+	rated := func(a osvAdvisory) bool { _, _, ok := a.severity(); return ok }
+	ordered := slices.Clone(advisories)
+	slices.SortStableFunc(ordered, func(a, b osvAdvisory) int {
+		if rated(a) == rated(b) {
+			return 0
+		}
+		if rated(a) {
+			return -1
+		}
+		return 1
+	})
+	seen := make(map[string]bool)
+	var out []Vulnerability
+	for _, a := range ordered {
+		ids := append([]string{a.ID}, a.Aliases...)
+		known := slices.ContainsFunc(ids, func(id string) bool { return seen[id] })
+		for _, id := range ids {
+			seen[id] = true
+		}
+		if known {
+			continue
+		}
+		v := Vulnerability{ID: a.ID, Summary: a.Summary, Severity: model.SeverityMajor}
+		if v.Summary == "" {
+			v.Summary, _, _ = strings.Cut(strings.TrimSpace(a.Details), "\n")
+		}
+		if sev, score, ok := a.severity(); ok {
+			v.Severity, v.CVSS, v.HasCVSS = sev, score, score >= 0
+		}
+		if !v.HasCVSS {
+			v.CVSS = 0
+		}
+		out = append(out, v)
 	}
+	return out
+}
 
-	out := make(map[string][]Vulnerability)
-	for idx, res := range parsed.Results {
-		if idx >= len(deps) {
-			break
-		}
-		key := deps[idx].Name + "@" + deps[idx].Version
-		for _, v := range res.Vulns {
-			vuln := Vulnerability{
-				ID:       v.ID,
-				Summary:  v.Summary,
-				Severity: model.SeverityMajor,
-			}
-			for _, s := range v.Severity {
-				if score, ok := CVSSv3BaseScore(s.Score); ok {
-					if !vuln.HasCVSS || score > vuln.CVSS {
-						vuln.CVSS = score
-						vuln.HasCVSS = true
-						vuln.Severity = SeverityFromCVSS(score)
-					}
-				}
-			}
-			out[key] = append(out[key], vuln)
+// severity rates the advisory by its CVSS v3 vector or, without one, by the level its database gives
+// (score is then -1). ok is false when it has neither.
+func (a osvAdvisory) severity() (sev model.Severity, score float64, ok bool) {
+	score = -1
+	for _, s := range a.Severity {
+		if base, valid := CVSSv3BaseScore(s.Score); valid && base > score {
+			score = base
 		}
 	}
-	return out, nil
+	if score >= 0 {
+		return SeverityFromCVSS(score), score, true
+	}
+	switch strings.ToUpper(a.DatabaseSpecific.Severity) {
+	case "CRITICAL":
+		return model.SeverityCritical, score, true
+	case "HIGH":
+		return model.SeverityMajor, score, true
+	case "MODERATE", "MEDIUM", "LOW":
+		return model.SeverityInfo, score, true
+	}
+	return model.SeverityMajor, score, false
 }
 
 // CheckDiff compares baseline vs current dependencies in a build manifest and emits

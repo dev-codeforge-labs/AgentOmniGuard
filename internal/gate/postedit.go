@@ -1,12 +1,12 @@
 package gate
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/cfgcheck"
@@ -33,7 +33,7 @@ type FileUnderCheck struct {
 	MovedFrom    string
 	BaselineText string
 	Deleted      bool
-	Applied      bool // true when the file existed before the session (relevant for migrations)
+	Applied      bool // true for a migration that may already have run (see migrationApplied)
 }
 
 // PostEditGate executes fast per-edit checks in parallel under fastGate.budgetMillis.
@@ -71,14 +71,17 @@ func (g *PostEditGate) Run(ctx context.Context, event model.HookEvent) model.Gat
 	touched := make(map[string]string, len(tracked))
 	for _, tf := range tracked {
 		touched[tf.RelPath] = tf.AbsPath
-		applied := tf.Baseline.Source != change.BaselineEmpty
+		movedFrom := tf.Change.MovedFrom
+		if rel, err := filepath.Rel(g.Paths.ProjectRoot(), movedFrom); err == nil && filepath.IsAbs(movedFrom) {
+			movedFrom = filepath.ToSlash(rel)
+		}
 		files = append(files, FileUnderCheck{
 			AbsPath:      tf.AbsPath,
 			RelPath:      tf.RelPath,
-			MovedFrom:    tf.Change.MovedFrom,
+			MovedFrom:    movedFrom,
 			BaselineText: tf.Baseline.Text,
 			Deleted:      tf.Change.Type == model.ChangeDelete,
-			Applied:      applied,
+			Applied:      migrationApplied(ctx, g.Git, cmp.Or(movedFrom, tf.RelPath), tf.Baseline.Source),
 		})
 	}
 
@@ -148,6 +151,7 @@ func (g *PostEditGate) seedEndOfTurnState(ctx context.Context, sessionID string,
 			known[rel] = HashFile(filepath.Join(g.Paths.ProjectRoot(), filepath.FromSlash(rel)))
 		}
 	}
+	TurnBaseline{Paths: g.Paths}.snapshotUserWork(sessionID, known, nil)
 	_ = store.SaveIfAbsent(sessionID, EndOfTurnState{Version: 1, KnownHashes: known, TurnOpen: true})
 }
 
@@ -165,9 +169,27 @@ func (g *PostEditGate) now() time.Time {
 	return time.Now()
 }
 
+// migrationApplied reports whether relPath may already have run against a database: it existed before
+// the session and, in a git repository, it was committed. A draft that was never committed may be
+// rewritten freely.
+func migrationApplied(ctx context.Context, git change.GitClient, relPath string, source change.BaselineSource) bool {
+	if source == change.BaselineEmpty {
+		return false
+	}
+	if source == change.BaselineGit || git == nil || !db.IsMigrationPath(relPath) {
+		return true
+	}
+	if isRepo, err := git.IsRepo(ctx); err != nil || !isRepo {
+		return true
+	}
+	_, committed, err := git.ShowHEAD(ctx, relPath)
+	return committed || err != nil
+}
+
 // RunFastPipeline executes file-local checks over files in parallel (max 4 workers)
-// respecting ctx deadline. Budget exhaustion cancels remaining work and returns
-// partial results + a note (never blocks by itself).
+// respecting ctx deadline. When the budget runs out it returns at once with the files already
+// finished + a note (never blocks by itself). Analyzers cannot be interrupted, so one that is still
+// running is abandoned: it ends on its own or with the process, and its result is discarded.
 func RunFastPipeline(
 	ctx context.Context,
 	paths state.Paths,
@@ -180,59 +202,83 @@ func RunFastPipeline(
 		return nil, nil, nil
 	}
 	type fileOut struct {
+		idx      int
 		findings []model.Finding
 		sups     []model.Suppression
 		note     string
 	}
 
-	results := make([]fileOut, len(files))
-	sem := make(chan struct{}, maxParallelFiles)
-	var wg sync.WaitGroup
-	var budgetHit bool
-	var budgetMu sync.Mutex
-
-	for i, f := range files {
-		if ctx.Err() != nil {
-			budgetMu.Lock()
-			budgetHit = true
-			budgetMu.Unlock()
-			break
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, item FileUnderCheck) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if ctx.Err() != nil {
-				budgetMu.Lock()
-				budgetHit = true
-				budgetMu.Unlock()
-				return
+	analyze := func(idx int, item FileUnderCheck) (out fileOut) {
+		// A panic in this goroutine is out of reach of cli.FailOpen and would kill the
+		// process with exit code 2, which Claude Code reads as BLOCK.
+		defer func() {
+			if r := recover(); r != nil {
+				out = fileOut{idx: idx, note: panicNote(item.RelPath, r)}
 			}
-			// A panic in this goroutine is out of reach of cli.FailOpen and would kill the
-			// process with exit code 2, which Claude Code reads as BLOCK.
-			defer func() {
-				if r := recover(); r != nil {
-					results[idx] = fileOut{note: panicNote(item.RelPath, r)}
-				}
-			}()
-			fnd, sup, note := AnalyzeFileLocal(ctx, paths, cfg, repo, reg, item)
-			results[idx] = fileOut{findings: fnd, sups: sup, note: note}
-		}(i, f)
+		}()
+		fnd, sup, note := AnalyzeFileLocal(ctx, paths, cfg, repo, reg, item)
+		return fileOut{idx: idx, findings: fnd, sups: sup, note: note}
 	}
-	wg.Wait()
 
-	for _, r := range results {
+	// Both channels have room for every file, so abandoned workers never block on them.
+	queue := make(chan int, len(files))
+	for i := range files {
+		queue <- i
+	}
+	close(queue)
+	done := make(chan fileOut, len(files))
+	for range min(maxParallelFiles, len(files)) {
+		go func() {
+			for i := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				done <- analyze(i, files[i])
+			}
+		}()
+	}
+
+	results := make([]fileOut, len(files))
+	finished := make([]bool, len(files))
+	for pending := len(files); pending > 0 && ctx.Err() == nil; {
+		select {
+		case r := <-done:
+			results[r.idx], finished[r.idx] = r, true
+			pending--
+		case <-ctx.Done():
+		}
+	}
+	for drained := false; !drained; { // results that arrived together with the deadline
+		select {
+		case r := <-done:
+			results[r.idx], finished[r.idx] = r, true
+		default:
+			drained = true
+		}
+	}
+
+	var skipped []string
+	for i, r := range results {
+		if !finished[i] {
+			skipped = append(skipped, filepath.ToSlash(files[i].RelPath))
+		}
 		findings = append(findings, r.findings...)
 		newSups = append(newSups, r.sups...)
 		if r.note != "" {
 			notes = append(notes, r.note)
 		}
 	}
-	if budgetHit || ctx.Err() != nil {
-		notes = append(notes, "Some checks were skipped: time budget exhausted (fast gate).")
+	if len(skipped) > 0 {
+		notes = append(notes, "Some checks were skipped: time budget exhausted (fast gate). Not checked: "+listSome(skipped, 5)+".")
 	}
 	return findings, newSups, notes
+}
+
+func listSome(names []string, limit int) string {
+	if len(names) <= limit {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:limit], ", "), len(names)-limit)
 }
 
 func panicNote(relPath string, r any) string {

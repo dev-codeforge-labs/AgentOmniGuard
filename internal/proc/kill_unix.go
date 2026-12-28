@@ -10,6 +10,13 @@ import (
 
 type processTreeHandle struct{}
 
+// newCommand prepares command to run in its own process group.
+func newCommand(command []string) *exec.Cmd {
+	cmd := exec.Command(command[0], command[1:]...)
+	configureProcessTree(cmd)
+	return cmd
+}
+
 func configureProcessTree(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,

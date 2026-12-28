@@ -1,8 +1,10 @@
 package report
 
 import (
+	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,9 +47,10 @@ func SortByRank(findings []model.Finding) {
 }
 
 // MergeDuplicates merges duplicate findings across engines.
-// Two findings match if they share a non-empty Fingerprint, OR share File + Category
-// within ±1 line when at least one is an AOG-* rule. AOG-* findings win; other
-// engines are recorded in Detail["alsoReportedBy"].
+// Two findings match if they share a non-empty Fingerprint, OR come from different engines and share
+// File + Category within ±1 line when at least one is an AOG-* rule. Findings of the same engine with
+// different fingerprints are different problems, so they are never merged, not even through a third
+// one. AOG-* findings win; other engines are recorded in Detail["alsoReportedBy"].
 func MergeDuplicates(findings []model.Finding) []model.Finding {
 	n := len(findings)
 	if n <= 1 {
@@ -67,21 +70,43 @@ func MergeDuplicates(findings []model.Finding) []model.Finding {
 		}
 		return x
 	}
-	union := func(a, b int) {
+	// distinct[root] maps each engine of a group to the fingerprint it contributed.
+	distinct := make([]map[string]model.Fingerprint, n)
+	for i, f := range findings {
+		distinct[i] = map[string]model.Fingerprint{f.Engine: f.Fingerprint}
+	}
+	union := func(a, b int, sameProblem bool) {
 		ra, rb := find(a), find(b)
-		if ra != rb {
-			if ra < rb {
-				parent[rb] = ra
-			} else {
-				parent[ra] = rb
+		if ra == rb {
+			return
+		}
+		if ra > rb {
+			ra, rb = rb, ra
+		}
+		if !sameProblem {
+			for engine, fp := range distinct[rb] {
+				if other, seen := distinct[ra][engine]; seen && (fp == "" || other != fp) {
+					return
+				}
 			}
 		}
+		maps.Copy(distinct[ra], distinct[rb])
+		parent[rb] = ra
 	}
 
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
-			if areDuplicates(findings[i], findings[j]) {
-				union(i, j)
+			if fp := findings[i].Fingerprint; fp != "" && fp == findings[j].Fingerprint {
+				union(i, j, true)
+			}
+		}
+	}
+	for distance := 0; distance <= 1; distance++ { // the closest pair wins
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				if sameSpot(findings[i], findings[j], distance) {
+					union(i, j, false)
+				}
 			}
 		}
 	}
@@ -117,6 +142,7 @@ func mergeGroup(findings []model.Finding, indices []int) model.Finding {
 		}
 	}
 	keep := findings[keepIdx]
+	keep.Message += alsoAtLines(findings, indices, keep)
 	engineSet := make(map[string]bool)
 	for _, i := range indices {
 		if i != keepIdx && findings[i].Engine != "" && findings[i].Engine != keep.Engine {
@@ -138,13 +164,43 @@ func mergeGroup(findings []model.Finding, indices []int) model.Finding {
 	return keep
 }
 
+// alsoAtLines names the other lines where the same engine reports the very same problem, so that all
+// of them get fixed in one go.
+func alsoAtLines(findings []model.Finding, indices []int, keep model.Finding) string {
+	const maxLines = 10
+	var lines []int
+	for _, i := range indices {
+		f := findings[i]
+		if f.Engine == keep.Engine && f.Line > 0 && f.Line != keep.Line &&
+			slashPath(f.File) == slashPath(keep.File) && !slices.Contains(lines, f.Line) {
+			lines = append(lines, f.Line)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	slices.Sort(lines)
+	more := ""
+	if len(lines) > maxLines {
+		more = fmt.Sprintf(" and %d more", len(lines)-maxLines)
+		lines = lines[:maxLines]
+	}
+	text := make([]string, len(lines))
+	for i, l := range lines {
+		text[i] = strconv.Itoa(l)
+	}
+	return " (also at line " + strings.Join(text, ", ") + more + ")"
+}
+
 func isAOGRule(f model.Finding) bool {
 	return strings.HasPrefix(f.RuleID, "AOG-")
 }
 
-func areDuplicates(a, b model.Finding) bool {
-	if a.Fingerprint != "" && a.Fingerprint == b.Fingerprint {
-		return true
+// sameSpot reports whether two engines probably describe one problem, distance lines apart. A finding
+// without a line has no spot.
+func sameSpot(a, b model.Finding, distance int) bool {
+	if a.Engine == b.Engine || a.Line <= 0 || b.Line <= 0 {
+		return false
 	}
 	if a.File == "" || slashPath(a.File) != slashPath(b.File) {
 		return false
@@ -156,7 +212,7 @@ func areDuplicates(a, b model.Finding) bool {
 	if diff < 0 {
 		diff = -diff
 	}
-	return diff <= 1 && (isAOGRule(a) || isAOGRule(b))
+	return diff == distance && (isAOGRule(a) || isAOGRule(b))
 }
 
 // CollapseCompileErrors compacts repetitive compiler diagnostics:

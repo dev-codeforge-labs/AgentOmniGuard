@@ -162,6 +162,9 @@ func (g ConfigGuard) ChangedLabels(sessionID string) []string {
 		if path, ok := strings.CutPrefix(label, explicitLabelPrefix); ok {
 			current[label] = rawFileHash(path)
 		}
+		if baseHash == "none" { // written by versions that told a missing hook file from one without our hooks
+			baseHash = absentMarker
+		}
 		if current[label] != baseHash {
 			changed = append(changed, label)
 		}
@@ -240,6 +243,7 @@ func rawFileHash(path string) string {
 
 // ownHooksHash hashes only AgentOmniGuard's own hook commands inside an agent
 // settings file, so unrelated edits (permissions, themes) never trip AOG-SUP-003.
+// A file without own hooks is the same as no file: creating or deleting it disables nothing.
 func ownHooksHash(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -247,7 +251,11 @@ func ownHooksHash(path string) string {
 	}
 	var root map[string]any
 	if err := json.Unmarshal(data, &root); err != nil {
-		// If the agent corrupted the JSON file itself, hash raw bytes so it triggers tampering.
+		// Not plain JSON (Gemini CLI also accepts comments). If our hooks are in there, any change
+		// may disable them, so hash the raw bytes.
+		if !ownHookPattern.Match(data) {
+			return absentMarker
+		}
 		sum := sha256.Sum256(data)
 		return "corrupt:" + hex.EncodeToString(sum[:])
 	}
@@ -277,7 +285,7 @@ func ownHooksHash(path string) string {
 	walk("", root["hooks"])
 	sort.Strings(ownLines)
 	if len(ownLines) == 0 {
-		return "none"
+		return absentMarker
 	}
 	sum := sha256.Sum256([]byte(strings.Join(ownLines, "\n")))
 	return hex.EncodeToString(sum[:])

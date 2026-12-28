@@ -180,6 +180,17 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	}
 
 	// 3. Acquire baselines for every changed file (including shell-edited files not yet in ledger).
+	resolved := make(map[string]change.Baseline, len(changedRel))
+	for _, rel := range changedRel {
+		resolved[rel] = g.resolveBaseline(runCtx, event.SessionID, rel)
+	}
+	renamedFrom := g.findRenames(runCtx, event.SessionID, candidates, hashes, changedRel, resolved)
+	renamed := make(map[string]bool, len(renamedFrom))
+	for newRel, oldRel := range renamedFrom {
+		renamed[oldRel] = true
+		resolved[newRel] = resolved[oldRel]
+	}
+
 	baselines := make(map[string]string, len(changedRel))
 	filesUnderCheck := make([]FileUnderCheck, 0, len(changedRel))
 	for _, rel := range changedRel {
@@ -188,14 +199,16 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 		if _, err := os.Stat(abs); os.IsNotExist(err) {
 			deleted = true
 		}
-		baseText, applied := g.resolveBaseline(runCtx, event.SessionID, rel)
-		baselines[rel] = baseText
+		baselines[rel] = resolved[rel].Text
+		if renamed[rel] {
+			continue // checked under its new name
+		}
 		filesUnderCheck = append(filesUnderCheck, FileUnderCheck{
 			AbsPath:      abs,
 			RelPath:      rel,
-			BaselineText: baseText,
+			BaselineText: resolved[rel].Text,
 			Deleted:      deleted,
-			Applied:      applied,
+			Applied:      migrationApplied(runCtx, g.Git, rel, resolved[rel].Source),
 		})
 	}
 
@@ -258,18 +271,21 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	return res
 }
 
-func (g *EndOfTurnGate) resolveBaseline(ctx context.Context, sessionID, rel string) (string, bool) {
+func (g *EndOfTurnGate) resolveBaseline(ctx context.Context, sessionID, rel string) change.Baseline {
 	if !g.AllUncommitted {
 		if base, ok := g.Tracker.ReadBaseline(sessionID, rel); ok {
-			return base.Text, base.Source != change.BaselineEmpty
+			return base
+		}
+		if base, ok := g.Tracker.ReadTurnStart(sessionID, rel); ok {
+			return base
 		}
 	}
 	if g.Git != nil {
 		if headText, found, err := g.Git.ShowHEAD(ctx, rel); err == nil && found {
-			return headText, true
+			return change.Baseline{Text: headText, Source: change.BaselineGit}
 		}
 	}
-	return "", false
+	return change.Baseline{Source: change.BaselineEmpty}
 }
 
 func (g *EndOfTurnGate) finalize(

@@ -198,3 +198,39 @@ func TestHumanMarkdownJSONAndSARIFOutputs(t *testing.T) {
 		t.Errorf("SARIF missing expected location/level:\n%s", sarifStr)
 	}
 }
+
+func TestMergeKeepsDifferentProblemsOfOneEngine(t *testing.T) {
+	compile := func(line int, msg string) model.Finding {
+		return model.Finding{RuleID: "AOG-COMP-001", Category: model.CategoryCompilation, Engine: "tsc",
+			File: "a.ts", Line: line, Message: msg, Fingerprint: model.Fingerprint(msg)}
+	}
+	failing := func(name string) model.Finding {
+		return model.Finding{RuleID: "AOG-TEST-001", Category: model.CategoryTestFailure, Engine: "go-test",
+			File: "a_test.go", Message: name + " failed", Fingerprint: model.Fingerprint(name)}
+	}
+	other := model.Finding{RuleID: "eslint:x", Category: model.CategoryCompilation, Engine: "eslint", File: "a.ts", Line: 4, Fingerprint: "e"}
+
+	for name, c := range map[string]struct {
+		in   []model.Finding
+		want int
+	}{
+		"errors on consecutive lines":           {[]model.Finding{compile(3, "x"), compile(4, "y"), compile(5, "z")}, 3},
+		"two errors on one line":                {[]model.Finding{compile(3, "x"), compile(3, "y")}, 2},
+		"failing tests without a line":          {[]model.Finding{failing("A"), failing("B"), failing("C")}, 3},
+		"another engine does not bridge errors": {[]model.Finding{compile(3, "x"), other, compile(4, "y"), compile(5, "z")}, 3},
+		"the same problem twice":                {[]model.Finding{compile(3, "again"), compile(9, "again")}, 1},
+	} {
+		got := MergeDuplicates(c.in)
+		if len(got) != c.want {
+			t.Errorf("%s: %d findings left, want %d: %+v", name, len(got), c.want, got)
+		}
+		for _, f := range got {
+			if strings.HasPrefix(f.Message, "again") && f.Message != "again (also at line 9)" {
+				t.Errorf("%s: message %q does not name the other line", name, f.Message)
+			}
+			if alsoBy := f.Detail[DetailAlsoReportedBy]; alsoBy != "" && f.Message != "y" {
+				t.Errorf("%s: eslint was attached to line %d instead of its own", name, f.Line)
+			}
+		}
+	}
+}

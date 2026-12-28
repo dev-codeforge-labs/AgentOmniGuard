@@ -334,3 +334,90 @@ func TestPanicInAnalyzerFailsOpen(t *testing.T) {
 		t.Errorf("the other file must still be checked, got %+v", findings)
 	}
 }
+
+// stuckAnalyzer ignores its context, like the real analyzers do.
+type stuckAnalyzer struct {
+	slowAnalyzer
+	release chan struct{}
+}
+
+func (s stuckAnalyzer) AnalyzeFile(context.Context, lang.FileContext) ([]model.Finding, error) {
+	<-s.release
+	return nil, nil
+}
+
+func TestBudgetInterruptsAnAnalyzerThatIsAlreadyRunning(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	var files []FileUnderCheck
+	for _, name := range []string{"b.txt", "a.go"} {
+		abs := filepath.Join(root, name)
+		if err := os.WriteFile(abs, []byte("k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, FileUnderCheck{AbsPath: abs, RelPath: name})
+	}
+	cfg := config.Default()
+	reg := lang.NewRegistry()
+	stuck := stuckAnalyzer{release: make(chan struct{})}
+	defer close(stuck.release)
+	reg.RegisterAnalyzer(stuck)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	type result struct {
+		findings []model.Finding
+		notes    []string
+	}
+	done := make(chan result, 1)
+	go func() {
+		findings, _, notes := RunFastPipeline(ctx, paths, &cfg, project.Repository{}, reg, files)
+		done <- result{findings, notes}
+	}()
+	select {
+	case r := <-done:
+		if len(r.findings) != 1 || r.findings[0].File != "b.txt" {
+			t.Errorf("the finished file must keep its findings, got %+v", r.findings)
+		}
+		if len(r.notes) != 1 || !strings.Contains(r.notes[0], "budget") || !strings.Contains(r.notes[0], "a.go") {
+			t.Errorf("expected a note naming the file that was not checked, got %q", r.notes)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the budget did not stop a running analyzer")
+	}
+}
+
+func TestOnlyChangesToOwnHooksAreTampering(t *testing.T) {
+	const ours = `"hooks":{"AfterTool":[{"hooks":[{"command":"aog hook --agent gemini --gate post-edit"}]}]}`
+	for _, c := range []struct {
+		name, before, after string
+		tampered            bool
+	}{
+		{"file created with only a theme", "", `{"theme":"dark"}`, false},
+		{"file without hooks deleted", `{"theme":"dark"}`, "", false},
+		{"file with comments and no hooks", "", "{ // mine\n \"theme\": \"dark\" }", false},
+		{"theme changed next to our hooks", `{` + ours + `}`, `{"theme":"dark",` + ours + `}`, false},
+		{"our hooks removed", `{` + ours + `}`, `{"theme":"dark"}`, true},
+		{"file with our hooks deleted", `{` + ours + `}`, "", true},
+		{"our hooks broken", `{` + ours + `}`, `{` + ours, true},
+		{"our hooks added", "", `{` + ours + `}`, true},
+	} {
+		root := t.TempDir()
+		file := filepath.Join(root, ".gemini", "settings.json")
+		_ = os.MkdirAll(filepath.Dir(file), 0o755)
+		put := func(content string) {
+			_ = os.Remove(file)
+			if content != "" {
+				_ = os.WriteFile(file, []byte(content), 0o644)
+			}
+		}
+		put(c.before)
+		guard := NewConfigGuard(state.NewPaths(root), t.TempDir())
+		guard.EnsureBaseline("s")
+		put(c.after)
+		if got := guard.TamperFindings("s"); (len(got) > 0) != c.tampered {
+			t.Errorf("%s: findings = %+v, want tampered = %v", c.name, got, c.tampered)
+		}
+	}
+}
