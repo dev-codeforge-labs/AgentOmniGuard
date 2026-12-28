@@ -554,7 +554,9 @@ func ParseUnresolvedDependencies(output, stackRelRoot, defaultManifest string) [
 
 func isOfflineCacheMiss(out string) bool {
 	low := strings.ToLower(out)
-	return strings.Contains(low, "offline mode") || strings.Contains(low, "has not been downloaded from it before") ||
+	return strings.Contains(low, "offline mode") ||
+		// Offline, Maven does not know the short name of a plugin that was never downloaded.
+		strings.Contains(low, "no plugin found for prefix") || strings.Contains(low, "has not been downloaded from it before") ||
 		strings.Contains(low, "multipleartifactsnotfoundexception") // Surefire 2 looking for its JUnit provider
 }
 

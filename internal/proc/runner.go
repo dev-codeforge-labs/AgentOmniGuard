@@ -18,6 +18,10 @@ import (
 // DefaultMaxOutputBytes caps captured stdout+stderr (tail preserved on overflow).
 const DefaultMaxOutputBytes = 4 * 1024 * 1024
 
+// outputGrace is how long the output is still read once the command itself has ended. A daemon it
+// left running (Gradle, MSBuild) may have inherited the output and would keep it open for hours.
+const outputGrace = 3 * time.Second
+
 // Request configures one child process invocation.
 type Request struct {
 	Command        []string          // executable followed by arguments; never passed through a shell string
@@ -75,6 +79,7 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	cmd.Env = buildEnv(req.Env)
 	cmd.Stdin = req.Stdin
+	cmd.WaitDelay = outputGrace
 
 	buf := newTailBuffer(maxBytes)
 	var writers []io.Writer
@@ -124,7 +129,7 @@ func (OSRunner) Run(ctx context.Context, req Request) (Result, error) {
 
 	elapsed := time.Since(start)
 	exitCode := 0
-	if waitErr != nil {
+	if waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) { // ErrWaitDelay: it ended well, see outputGrace
 		var ee *exec.ExitError
 		if errors.As(waitErr, &ee) {
 			exitCode = ee.ExitCode()

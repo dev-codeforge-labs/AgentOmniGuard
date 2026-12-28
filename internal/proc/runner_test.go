@@ -43,6 +43,17 @@ func TestHelperProcess(t *testing.T) {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o644)
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+	case "leave_daemon":
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+		child.Env = append(os.Environ(), "AOG_PROC_TEST_MODE=sleep_forever")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		fmt.Println("build finished")
+		code, _ := strconv.Atoi(os.Getenv("AOG_PROC_TEST_EXIT"))
+		os.Exit(code)
 	case "sleep_forever":
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
@@ -144,6 +155,23 @@ func TestOSRunnerTimeoutKillsProcessTree(t *testing.T) {
 	}
 	if isProcessAlive(pid) {
 		t.Fatalf("grandchild process %d survived process-tree kill", pid)
+	}
+}
+
+// TestDaemonHoldingTheOutputDoesNotBlock: a build tool may leave a daemon that inherited its output.
+func TestDaemonHoldingTheOutputDoesNotBlock(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			res, err := NewRunner().Run(context.Background(), Request{
+				Command: []string{os.Args[0], "-test.run=^TestHelperProcess$"},
+				Env:     map[string]string{"AOG_PROC_TEST_MODE": "leave_daemon", "AOG_PROC_TEST_EXIT": strconv.Itoa(code)},
+				Timeout: 20 * time.Second,
+			})
+			if err != nil || res.TimedOut || res.ExitCode != code || !strings.Contains(res.Output, "build finished") {
+				t.Errorf("got %+v, %v", res, err)
+			}
+		})
 	}
 }
 
