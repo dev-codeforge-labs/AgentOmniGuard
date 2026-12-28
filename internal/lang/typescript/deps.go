@@ -63,7 +63,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 		}
 		baseDeps := ParsePackageJSON([]byte(req.Baselines[rel]))
 		curDeps := ParsePackageJSON(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, curDeps)
+		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
 		findings = append(findings, diffF...)
 		if osvEnabled && len(changed) > 0 && client != nil {
 			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
@@ -154,11 +154,15 @@ func ParsePackageJSON(data []byte) []deps.Dependency {
 				continue
 			}
 			seen[name] = true
-			ver := normalizeNPMVersion(m[name])
+			ver, rng := normalizeNPMVersion(m[name]), ""
+			if ver != "" && deps.IsRange(m[name]) {
+				rng = strings.TrimSpace(m[name])
+			}
 			out = append(out, deps.Dependency{
 				Ecosystem: deps.EcosystemNPM,
 				Name:      name,
 				Version:   ver,
+				Range:     rng,
 				Line:      findLine(name),
 			})
 		}

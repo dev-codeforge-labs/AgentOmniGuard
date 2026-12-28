@@ -74,7 +74,7 @@ Shell edits (`sed`, `cat >`, PowerShell `Set-Content`) that bypass edit hooks ar
 
 ## Building from Source
 
-Requires Go 1.22+ (no C compiler needed; `CGO_ENABLED=0`).
+Requires Go 1.27.1 or later (no C compiler needed; `CGO_ENABLED=0`).
 
 To build all release deliverables (`dist/agentomniguard-<version>-<os>-<arch>.{zip,tar.gz}` + `SHA256SUMS.txt`):
 

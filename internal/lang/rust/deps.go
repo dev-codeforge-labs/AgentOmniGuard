@@ -61,7 +61,7 @@ func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]mod
 		}
 		baseDeps := ParseCargoToml([]byte(req.Baselines[rel]))
 		curDeps := ParseCargoToml(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, curDeps)
+		diffF, changed := deps.CheckDiff(rel, baseDeps, deps.MarkLocked(req.ProjectRoot, rel, curDeps))
 		findings = append(findings, diffF...)
 		if osvEnabled && len(changed) > 0 && client != nil {
 			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
@@ -115,6 +115,10 @@ func ParseCargoToml(data []byte) []deps.Dependency {
 
 	add := func(name, ver string, line int) {
 		name = strings.TrimSpace(name)
+		rng := ""
+		if deps.IsRange(ver) { // a bare "1.2.3" is one too, but that is how every crate is declared
+			rng = strings.TrimSpace(ver)
+		}
 		ver = normalizeCargoVersion(ver)
 		if name == "" || seen[name] {
 			return
@@ -124,6 +128,7 @@ func ParseCargoToml(data []byte) []deps.Dependency {
 			Ecosystem: deps.EcosystemCrates,
 			Name:      name,
 			Version:   ver,
+			Range:     rng,
 			Line:      line,
 		})
 	}
@@ -178,5 +183,6 @@ func normalizeCargoVersion(v string) string {
 	v = strings.TrimSpace(v)
 	v = strings.TrimPrefix(v, "=")
 	v = strings.TrimPrefix(v, "^")
+	v = strings.TrimPrefix(v, "~")
 	return strings.TrimSpace(v)
 }

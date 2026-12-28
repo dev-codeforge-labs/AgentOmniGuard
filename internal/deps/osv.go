@@ -42,6 +42,8 @@ type Dependency struct {
 	Ecosystem string // Maven | Go | NuGet | PyPI | crates.io | npm
 	Name      string // e.g. "org.apache.logging.log4j:log4j-core" or "github.com/gin-gonic/gin"
 	Version   string
+	Range     string // the version as written ("^1.2.3") when it is a range and Version only its lower end
+	Locked    bool   // a lockfile fixes the version (see MarkLocked)
 	Line      int
 }
 
@@ -321,8 +323,18 @@ func CheckDiff(relPath string, baseline, current []Dependency) (findings []model
 			}
 		}
 
-		if (!existed || prev.Version != cur.Version) && IsUnpinned(cur.Version) {
-			msg := fmt.Sprintf("Dependency %s uses unpinned or snapshot version %q.", cur.Name, cur.Version)
+		written := cur.Version
+		if cur.Range != "" {
+			written = cur.Range
+		}
+		unpinned := isFloating(written) && !IsRange(written) || IsRange(written) && !cur.Locked
+		if (!existed || prev.Version != cur.Version || prev.Range != cur.Range) && unpinned {
+			msg := fmt.Sprintf("Dependency %s uses unpinned or snapshot version %q.", cur.Name, written)
+			fix := "Pin an exact released version so builds stay reproducible."
+			if IsRange(written) {
+				msg = fmt.Sprintf("Dependency %s accepts any version in %q and no lockfile fixes which one.", cur.Name, written)
+				fix = "Pin an exact released version, or commit the lockfile of the package manager, so builds stay reproducible."
+			}
 			findings = append(findings, model.Finding{
 				RuleID:      RuleDepUnpinned,
 				Title:       "Unpinned or snapshot version",
@@ -332,8 +344,8 @@ func CheckDiff(relPath string, baseline, current []Dependency) (findings []model
 				File:        rel,
 				Line:        cur.Line,
 				Message:     msg,
-				Remediation: "Pin an exact released version so builds stay reproducible.",
-				Fingerprint: change.ComputeFingerprint(RuleDepUnpinned, rel, cur.Name+"@"+cur.Version),
+				Remediation: fix,
+				Fingerprint: change.ComputeFingerprint(RuleDepUnpinned, rel, cur.Name+"@"+written),
 			})
 		}
 	}

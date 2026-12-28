@@ -400,3 +400,16 @@ func TestCargoChecksEveryWorkspaceMember(t *testing.T) {
 		}
 	}
 }
+
+func TestCargoRangesAreKept(t *testing.T) {
+	want := map[string][2]string{"usual": {"1.0", ""}, "tilde": {"1.2", "~1.2"}, "exact": {"1.2.3", ""}, "wide": {">=1, <3", ">=1, <3"}}
+	got := ParseCargoToml([]byte("[dependencies]\nusual = \"1.0\"\ntilde = \"~1.2\"\nexact = \"=1.2.3\"\nwide = { version = \">=1, <3\" }\n"))
+	if len(got) != len(want) {
+		t.Fatalf("unexpected dependencies: %+v", got)
+	}
+	for _, d := range got {
+		if w := want[d.Name]; d.Version != w[0] || d.Range != w[1] {
+			t.Errorf("%s: version %q, range %q, want %v", d.Name, d.Version, d.Range, w)
+		}
+	}
+}

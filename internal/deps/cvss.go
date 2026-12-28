@@ -2,7 +2,6 @@ package deps
 
 import (
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
@@ -86,63 +85,4 @@ func SeverityFromCVSS(score float64) model.Severity {
 	default:
 		return model.SeverityInfo
 	}
-}
-
-// IsUnpinned reports whether a dependency version uses ranges, wildcards, snapshots, or floating tags.
-func IsUnpinned(version string) bool {
-	v := strings.TrimSpace(version)
-	if v == "" {
-		return false
-	}
-	upper := strings.ToUpper(v)
-	if strings.Contains(upper, "SNAPSHOT") || upper == "LATEST" || upper == "RELEASE" || upper == "*" {
-		return true
-	}
-	return strings.ContainsAny(v, "[](),*")
-}
-
-// CompareVersions compares two dotted numeric versions (e.g. "1.10.2" vs "1.2.9").
-// Returns -1 if a < b, 0 if equal, +1 if a > b.
-func CompareVersions(a, b string) int {
-	pa := splitVersionTokens(strings.TrimPrefix(strings.TrimSpace(a), "v"))
-	pb := splitVersionTokens(strings.TrimPrefix(strings.TrimSpace(b), "v"))
-	maxLen := len(pa)
-	if len(pb) > maxLen {
-		maxLen = len(pb)
-	}
-	for i := 0; i < maxLen; i++ {
-		var ta, tb string
-		if i < len(pa) {
-			ta = pa[i]
-		}
-		if i < len(pb) {
-			tb = pb[i]
-		}
-		na, errA := strconv.Atoi(ta)
-		nb, errB := strconv.Atoi(tb)
-		if errA == nil && errB == nil {
-			if na < nb {
-				return -1
-			}
-			if na > nb {
-				return 1
-			}
-			continue
-		}
-		if ta < tb {
-			return -1
-		}
-		if ta > tb {
-			return 1
-		}
-	}
-	return 0
-}
-
-func splitVersionTokens(v string) []string {
-	// Strip build metadata after '+'
-	if core, _, ok := strings.Cut(v, "+"); ok {
-		v = core
-	}
-	return strings.FieldsFunc(v, func(r rune) bool { return r == '.' || r == '-' })
 }

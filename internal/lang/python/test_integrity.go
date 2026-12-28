@@ -121,7 +121,7 @@ func checkPythonDiff(fc lang.FileContext) ([]model.Finding, error) {
 		if !fc.Deleted && len(fc.Content) > 0 && isPythonManifest(base) {
 			baseDeps := ParsePythonDependencies(fc.RelPath, fc.Baseline)
 			curDeps := ParsePythonDependencies(fc.RelPath, fc.Content)
-			diffF, _ := deps.CheckDiff(fc.RelPath, baseDeps, curDeps)
+			diffF, _ := deps.CheckDiff(fc.RelPath, baseDeps, deps.MarkLocked(fc.ProjectRoot, fc.RelPath, curDeps))
 			out = append(out, diffF...)
 		}
 		return out, nil

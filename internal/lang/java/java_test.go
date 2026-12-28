@@ -195,7 +195,7 @@ func TestParseJavacOutputMavenGradleAndBOM(t *testing.T) {
 [ERROR]   location: variable x of type com.acme.Baz
 [ERROR] /repo/src/main/java/com/acme/Bom.java:[1,1] illegal character: '\ufeff'
 `
-	got := ParseJavacOutput(mavenOut, "/repo", "maven")
+	got := ParseJavacOutput(mavenOut, "/repo", "", "maven")
 	if len(got) != 2 {
 		t.Fatalf("expected 2 maven findings, got %d: %+v", len(got), got)
 	}
@@ -214,7 +214,7 @@ func TestParseJavacOutputMavenGradleAndBOM(t *testing.T) {
              ^
 1 error
 `
-	g := ParseJavacOutput(gradleOut, "/repo", "gradle")
+	g := ParseJavacOutput(gradleOut, "/repo", "", "gradle")
 	if len(g) != 1 || g[0].Line != 9 || g[0].File != "src/main/java/com/acme/App.java" {
 		t.Fatalf("unexpected gradle finding: %+v", g)
 	}

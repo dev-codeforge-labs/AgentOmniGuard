@@ -395,7 +395,7 @@ func AnalyzeFileLocal(
 		for _, az := range matchedAnalyzers {
 			az := az
 			scoped, err := change.AnalyzeScoped(paths, cfg, funcAnalyzer{
-				id: "lang-" + string(az.ID()) + "-v1",
+				id: "lang-" + string(az.ID()) + "-v2",
 				fn: func(p, content string) ([]model.Finding, error) {
 					return az.AnalyzeFile(ctx, lang.FileContext{
 						ProjectRoot: paths.ProjectRoot(),

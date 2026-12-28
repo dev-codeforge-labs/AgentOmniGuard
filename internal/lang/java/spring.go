@@ -68,24 +68,16 @@ func (jf *javaFile) hasSpringOrJPA() bool {
 }
 
 func (jf *javaFile) isJakartaProject() bool {
-	if jf.stack != nil {
-		if jf.stack.HasFramework("jakarta") || jf.stack.HasFramework("spring-boot-3") || jf.stack.JavaRelease >= 17 {
-			// Check stack frameworks for jakarta / spring-boot
-		}
-		if jf.stack.HasFramework("jakarta") {
-			return true
-		}
+	if jf.stack != nil && jf.stack.HasFramework("jakarta") {
+		return true
 	}
 	for _, imp := range jf.imports {
 		if strings.HasPrefix(imp.path, "jakarta.") {
 			return true
 		}
 	}
-	// If stack explicitly marks spring-boot without javax-only legacy marker, treat Spring Boot 3+ / default Spring stack as Jakarta.
-	if jf.stack != nil && jf.stack.HasFramework("spring-boot") {
-		return true
-	}
-	return false
+	// Spring Boot of an unknown version is taken as 3+; Boot 2 still uses javax.
+	return jf.stack != nil && jf.stack.HasFramework("spring-boot") && !jf.stack.HasFramework("spring-boot-2")
 }
 
 // AOG-SPR-001: Proxy annotation (@Transactional/@Async/@Cacheable/@CacheEvict/@Retryable) on private, final, or static method.

@@ -300,3 +300,12 @@ func TestPackageJSONParserOSVAndESLint(t *testing.T) {
 		t.Fatalf("unexpected eslint findings: %+v", ef)
 	}
 }
+
+func TestPackageJSONRangesAreKept(t *testing.T) {
+	want := map[string][2]string{"caret": {"1.2.3", "^1.2.3"}, "tilde": {"1.2.3", "~1.2.3"}, "exact": {"1.2.3", ""}, "local": {"", ""}}
+	for _, d := range ParsePackageJSON([]byte(`{"dependencies":{"caret":"^1.2.3","tilde":"~1.2.3","exact":"1.2.3","local":"workspace:^1.0.0"}}`)) {
+		if w := want[d.Name]; d.Version != w[0] || d.Range != w[1] {
+			t.Errorf("%s: version %q, range %q, want %v", d.Name, d.Version, d.Range, w)
+		}
+	}
+}

@@ -95,7 +95,8 @@ func checkTSDiff(fc lang.FileContext) ([]model.Finding, error) {
 		var out []model.Finding
 		out = append(out, checkJSTestConfigSkip(fc)...)
 		if base == "package.json" && !fc.Deleted && len(fc.Content) > 0 {
-			diffF, _ := deps.CheckDiff(fc.RelPath, ParsePackageJSON(fc.Baseline), ParsePackageJSON(fc.Content))
+			diffF, _ := deps.CheckDiff(fc.RelPath, ParsePackageJSON(fc.Baseline),
+				deps.MarkLocked(fc.ProjectRoot, fc.RelPath, ParsePackageJSON(fc.Content)))
 			out = append(out, diffF...)
 		}
 		return out, nil
