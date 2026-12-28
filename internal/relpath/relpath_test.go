@@ -1,6 +1,7 @@
 package relpath
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -57,5 +58,35 @@ func TestFromTool(t *testing.T) {
 	}
 	if got := FromTool("/C:/repo/src/A.java", "C:/repo", ""); filepath.Separator == '\\' && got != "src/A.java" {
 		t.Errorf("Maven path: got %q", got)
+	}
+}
+
+// TestProjectBehindASymbolicLink: on macOS /var is a link, and tools print /private/var.
+func TestProjectBehindASymbolicLink(t *testing.T) {
+	real := Real(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(real, "svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	// The agent may name an edited file by either path, also when it no longer exists.
+	for _, c := range [][2]string{{link, real}, {real, link}, {link, link}} {
+		if got, ok := Within(c[0], filepath.Join(c[1], "svc", "a.go")); !ok || got != "svc/a.go" {
+			t.Errorf("Within(%q, %q) = %q, %v", c[0], c[1], got, ok)
+		}
+	}
+	if got, ok := Within(link, filepath.Join(filepath.Dir(real), "other.go")); ok {
+		t.Errorf("a file outside the project was named %q", got)
+	}
+	for raw, want := range map[string]string{
+		filepath.Join(real, "svc", "a.go"): "svc/a.go",
+		filepath.Join(link, "svc", "a.go"): "svc/a.go",
+		filepath.Join(real, "lib", "b.go"): "lib/b.go", // another project of the repository
+	} {
+		if got := FromTool(raw, filepath.Join(link, "svc"), "svc"); got != want {
+			t.Errorf("FromTool(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }

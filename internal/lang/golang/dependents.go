@@ -11,6 +11,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 type goListPackage struct {
@@ -61,8 +62,10 @@ func parseGoList(output string) []goListPackage {
 }
 
 func selectDependents(pkgs []goListPackage, moduleDir string, edited []string) dependentPackages {
+	// go prints real paths, also when the project was opened through a symbolic link.
+	moduleDir = relpath.Real(moduleDir)
 	pattern := func(p goListPackage) string {
-		rel, err := filepath.Rel(moduleDir, p.Dir)
+		rel, err := filepath.Rel(moduleDir, relpath.Real(p.Dir))
 		if err != nil || p.Dir == "" || strings.HasPrefix(rel, "..") {
 			return ""
 		}
@@ -84,7 +87,7 @@ func selectDependents(pkgs []goListPackage, moduleDir string, edited []string) d
 	// A package that no longer exists is not listed, but others may still import it.
 	if len(pkgs) > 0 && pkgs[0].Module != nil {
 		for _, e := range edited {
-			if rel, err := filepath.Rel(pkgs[0].Module.Dir, filepath.Join(moduleDir, filepath.FromSlash(e))); err == nil {
+			if rel, err := filepath.Rel(relpath.Real(pkgs[0].Module.Dir), filepath.Join(moduleDir, filepath.FromSlash(e))); err == nil {
 				editedImports[path.Join(pkgs[0].Module.Path, filepath.ToSlash(rel))] = true
 			}
 		}
