@@ -10,13 +10,18 @@ import (
 type AgentKind string
 
 const (
-	AgentClaude AgentKind = "claude"
-	AgentGemini AgentKind = "gemini"
-	AgentCodex  AgentKind = "codex"
-	AgentManual AgentKind = "manual"
+	AgentClaude      AgentKind = "claude"
+	AgentGemini      AgentKind = "gemini"
+	AgentCodex       AgentKind = "codex"
+	AgentAntigravity AgentKind = "antigravity"
+	AgentManual      AgentKind = "manual"
 )
 
-// ParseAgentKind parses "claude|gemini|codex|manual" case-insensitively.
+// HookAgents lists the agents whose hooks can be installed.
+var HookAgents = []AgentKind{AgentClaude, AgentGemini, AgentCodex, AgentAntigravity}
+
+// ParseAgentKind parses "claude|gemini|codex|antigravity|manual" case-insensitively. "agy" is the
+// command of Antigravity.
 func ParseAgentKind(raw string) (AgentKind, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "claude":
@@ -25,6 +30,8 @@ func ParseAgentKind(raw string) (AgentKind, bool) {
 		return AgentGemini, true
 	case "codex":
 		return AgentCodex, true
+	case "antigravity", "agy":
+		return AgentAntigravity, true
 	case "manual":
 		return AgentManual, true
 	default:
@@ -40,6 +47,8 @@ func (a AgentKind) DisplayName() string {
 		return "Gemini CLI"
 	case AgentCodex:
 		return "Codex"
+	case AgentAntigravity:
+		return "Antigravity"
 	case AgentManual:
 		return "Manual"
 	default:

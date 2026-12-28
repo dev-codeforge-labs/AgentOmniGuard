@@ -28,13 +28,13 @@ func runInstall(global GlobalOptions, args []string, ioStreams IO) int {
 
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(ioStreams.Stderr)
-	fs.StringVar(&agentFlag, "agent", "", "Required: claude | gemini | codex | all.")
+	fs.StringVar(&agentFlag, "agent", "", "Required: claude | gemini | codex | antigravity | all.")
 	fs.StringVar(&scope, "scope", "project", "project | user.")
 	fs.StringVar(&preEdit, "pre-edit", "auto", "auto | always | never.")
 	fs.StringVar(&commandPath, "command", "", "Path to agentomniguard binary (default: current executable).")
 	fs.BoolVar(&dryRun, "dry-run", false, "Print resulting hook configuration without writing files.")
 	fs.Usage = func() {
-		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard install --agent claude|gemini|codex|all [--scope project|user] [--pre-edit auto|always|never] [--command <path>] [--dry-run]")
+		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard install --agent claude|gemini|codex|antigravity|all [--scope project|user] [--pre-edit auto|always|never] [--command <path>] [--dry-run]")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -115,10 +115,10 @@ func runUninstall(global GlobalOptions, args []string, ioStreams IO) int {
 	var agentFlag, scope string
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(ioStreams.Stderr)
-	fs.StringVar(&agentFlag, "agent", "", "Required: claude | gemini | codex | all.")
+	fs.StringVar(&agentFlag, "agent", "", "Required: claude | gemini | codex | antigravity | all.")
 	fs.StringVar(&scope, "scope", "project", "project | user.")
 	fs.Usage = func() {
-		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard uninstall --agent claude|gemini|codex|all [--scope project|user]")
+		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard uninstall --agent claude|gemini|codex|antigravity|all [--scope project|user]")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -302,16 +302,11 @@ func runHandoff(global GlobalOptions, args []string, ioStreams IO) int {
 }
 
 func parseTargetAgents(raw string) ([]model.AgentKind, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "claude":
-		return []model.AgentKind{model.AgentClaude}, nil
-	case "gemini":
-		return []model.AgentKind{model.AgentGemini}, nil
-	case "codex":
-		return []model.AgentKind{model.AgentCodex}, nil
-	case "all":
-		return []model.AgentKind{model.AgentClaude, model.AgentGemini, model.AgentCodex}, nil
-	default:
-		return nil, fmt.Errorf("--agent is required and must be one of: claude, gemini, codex, all (got %q)", raw)
+	if strings.EqualFold(strings.TrimSpace(raw), "all") {
+		return model.HookAgents, nil
 	}
+	if kind, ok := model.ParseAgentKind(raw); ok && kind != model.AgentManual {
+		return []model.AgentKind{kind}, nil
+	}
+	return nil, fmt.Errorf("--agent is required and must be one of: claude, gemini, codex, antigravity, all (got %q)", raw)
 }

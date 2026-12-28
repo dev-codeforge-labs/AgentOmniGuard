@@ -33,13 +33,16 @@ const (
 	explicitLabelPrefix = "--config "
 )
 
-var ownHookPattern = regexp.MustCompile(`\bhook\s+--agent\s+(claude|gemini|codex)\s+--gate\s+[a-z-]+\b`)
+var ownHookPattern = regexp.MustCompile(`\bhook\s+--agent\s+(claude|gemini|codex|antigravity)\s+--gate\s+[a-z-]+\b`)
 
 var guardedHookFiles = map[string]string{
 	"Claude Code hooks (.claude/settings.json)": ".claude/settings.json",
 	"Gemini CLI hooks (.gemini/settings.json)":  ".gemini/settings.json",
 	"Codex hooks (.codex/hooks.json)":           ".codex/hooks.json",
+	"Antigravity hooks (" + agyHooksFile + ")":  agyHooksFile,
 }
+
+const agyHooksFile = ".agents/hooks.json"
 
 // ConfigGuard freezes AgentOmniGuard's configuration and own hook entries at the
 // first hook of a session so an agent cannot disable the guard mid-session.
@@ -282,7 +285,16 @@ func ownHooksHash(path string) string {
 			}
 		}
 	}
-	walk("", root["hooks"])
+	if strings.HasSuffix(filepath.ToSlash(path), agyHooksFile) {
+		// Antigravity groups hooks under free names, and each group can be turned off.
+		for name, def := range root {
+			if group, ok := def.(map[string]any); ok && group["enabled"] != false {
+				walk("."+name, group)
+			}
+		}
+	} else {
+		walk("", root["hooks"])
+	}
 	sort.Strings(ownLines)
 	if len(ownLines) == 0 {
 		return absentMarker

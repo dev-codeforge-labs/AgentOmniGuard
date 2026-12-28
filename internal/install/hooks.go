@@ -27,9 +27,11 @@ type gateSpec struct {
 	claudeEvent   string
 	geminiEvent   string
 	codexEvent    string
+	agyEvent      string
 	claudeMatcher string
 	geminiMatcher string
 	codexMatcher  string
+	agyMatcher    string
 	timeoutSec    int
 	statusMsg     string
 }
@@ -40,9 +42,11 @@ var allGateSpecs = []gateSpec{
 		claudeEvent:   "PreToolUse",
 		geminiEvent:   "BeforeTool",
 		codexEvent:    "PreToolUse",
+		agyEvent:      "PreToolUse",
 		claudeMatcher: "Edit|Write|MultiEdit",
 		geminiMatcher: "write_file|replace",
 		codexMatcher:  "^apply_patch$",
+		agyMatcher:    "write_file|edit_file",
 		timeoutSec:    10,
 		statusMsg:     "AgentOmniGuard: taking a baseline of the file...",
 	},
@@ -51,9 +55,11 @@ var allGateSpecs = []gateSpec{
 		claudeEvent:   "PostToolUse",
 		geminiEvent:   "AfterTool",
 		codexEvent:    "PostToolUse",
+		agyEvent:      "PostToolUse",
 		claudeMatcher: "Edit|Write|MultiEdit",
 		geminiMatcher: "write_file|replace",
 		codexMatcher:  "^apply_patch$",
+		agyMatcher:    "write_file|edit_file",
 		timeoutSec:    30,
 		statusMsg:     "AgentOmniGuard: checking edited file...",
 	},
@@ -62,6 +68,7 @@ var allGateSpecs = []gateSpec{
 		claudeEvent: "Stop",
 		geminiEvent: "AfterAgent",
 		codexEvent:  "Stop",
+		agyEvent:    "Stop",
 		timeoutSec:  600,
 		statusMsg:   "AgentOmniGuard: compiling and running affected tests...",
 	},
@@ -70,11 +77,16 @@ var allGateSpecs = []gateSpec{
 		claudeEvent: "UserPromptSubmit",
 		geminiEvent: "BeforeAgent",
 		codexEvent:  "UserPromptSubmit",
+		agyEvent:    "PreInvocation",
 		timeoutSec:  10,
 	},
 }
 
-var ownCommandRe = regexp.MustCompile(`\bhook\s+--agent\s+(claude|gemini|codex)\s+--gate\s+([a-z-]+)\b`)
+var ownCommandRe = regexp.MustCompile(`\bhook\s+--agent\s+(claude|gemini|codex|antigravity)\s+--gate\s+([a-z-]+)\b`)
+
+// agyDefinition is the name of our entry in the hooks.json of Antigravity, which groups the hooks of
+// each owner under a name instead of having a "hooks" object.
+const agyDefinition = "agentomniguard"
 
 // SettingsPath returns the hook settings file path for agent in project or user scope.
 func SettingsPath(agent model.AgentKind, scope, projectRoot, userHome string) (string, error) {
@@ -89,6 +101,11 @@ func SettingsPath(agent model.AgentKind, scope, projectRoot, userHome string) (s
 		return filepath.Join(base, ".gemini", "settings.json"), nil
 	case model.AgentCodex:
 		return filepath.Join(base, ".codex", "hooks.json"), nil
+	case model.AgentAntigravity:
+		if strings.EqualFold(scope, "user") {
+			return filepath.Join(base, ".gemini", "config", "hooks.json"), nil
+		}
+		return filepath.Join(base, ".agents", "hooks.json"), nil
 	default:
 		return "", fmt.Errorf("unsupported agent %q", agent)
 	}
@@ -96,7 +113,7 @@ func SettingsPath(agent model.AgentKind, scope, projectRoot, userHome string) (s
 
 // LauncherFor formats the executable invocation for the target agent and OS.
 // On Windows, Gemini CLI and Codex (commandWindows) execute hooks via PowerShell,
-// where a quoted path requires the call operator '& "C:/..."'.
+// where a quoted path requires the call operator '& "C:/..."'. Antigravity uses cmd.exe.
 func LauncherFor(agent model.AgentKind, exePath string, windows bool) string {
 	norm := filepath.ToSlash(exePath)
 	if windows {
@@ -114,7 +131,10 @@ func LauncherFor(agent model.AgentKind, exePath string, windows bool) string {
 // and unrelated settings are preserved intact; running twice is idempotent.
 func MergeHooks(existing map[string]any, agent model.AgentKind, exePath string, windows, includePreEdit bool) map[string]any {
 	root := cloneJSONMap(existing)
-	hooksObj := getOrCreateMap(root, "hooks")
+	hooksObj := getOrCreateMap(root, hooksKey(agent))
+	if agent == model.AgentAntigravity {
+		delete(hooksObj, "enabled") // installing again also turns the hooks on again
+	}
 
 	for _, spec := range allGateSpecs {
 		eventName := spec.eventName(agent)
@@ -133,7 +153,7 @@ func MergeHooks(existing map[string]any, agent model.AgentKind, exePath string, 
 // UninstallHooks removes only AgentOmniGuard entries from existing, preserving foreign hooks.
 func UninstallHooks(existing map[string]any, agent model.AgentKind) map[string]any {
 	root := cloneJSONMap(existing)
-	hooksObj, ok := root["hooks"].(map[string]any)
+	hooksObj, ok := root[hooksKey(agent)].(map[string]any)
 	if !ok {
 		return root
 	}
@@ -141,13 +161,16 @@ func UninstallHooks(existing map[string]any, agent model.AgentKind) map[string]a
 		removeGateFromEvent(hooksObj, spec.eventName(agent), agent, spec.gate)
 	}
 	cleanupEmptyHooks(hooksObj)
+	if agent == model.AgentAntigravity && len(hooksObj) == 0 {
+		delete(root, agyDefinition)
+	}
 	return root
 }
 
 // InstalledGates returns the set of AgentOmniGuard gates currently configured in settings.
 func InstalledGates(settings map[string]any, agent model.AgentKind) []model.GateKind {
-	hooksObj, ok := settings["hooks"].(map[string]any)
-	if !ok {
+	hooksObj, ok := settings[hooksKey(agent)].(map[string]any)
+	if !ok || (agent == model.AgentAntigravity && hooksObj["enabled"] == false) {
 		return nil
 	}
 	var out []model.GateKind
@@ -157,7 +180,7 @@ func InstalledGates(settings map[string]any, agent model.AgentKind) []model.Gate
 			if !ok {
 				continue
 			}
-			for _, h := range getSlice(grpMap["hooks"]) {
+			for _, h := range handlers(grpMap) {
 				if hm, ok := h.(map[string]any); ok && isOwnHook(hm, agent, spec.gate) {
 					out = append(out, spec.gate)
 					break
@@ -258,6 +281,8 @@ func (s gateSpec) eventName(agent model.AgentKind) string {
 		return s.claudeEvent
 	case model.AgentGemini:
 		return s.geminiEvent
+	case model.AgentAntigravity:
+		return s.agyEvent
 	default:
 		return s.codexEvent
 	}
@@ -269,9 +294,27 @@ func (s gateSpec) matcher(agent model.AgentKind) string {
 		return s.claudeMatcher
 	case model.AgentGemini:
 		return s.geminiMatcher
+	case model.AgentAntigravity:
+		return s.agyMatcher
 	default:
 		return s.codexMatcher
 	}
+}
+
+func hooksKey(agent model.AgentKind) string {
+	if agent == model.AgentAntigravity {
+		return agyDefinition
+	}
+	return "hooks"
+}
+
+// handlers returns the hooks of a group. Antigravity lists those of events without a matcher
+// directly, so there the entry is the hook.
+func handlers(group map[string]any) []any {
+	if _, grouped := group["hooks"]; !grouped && group["command"] != nil {
+		return []any{group}
+	}
+	return getSlice(group["hooks"])
 }
 
 func buildHookGroup(spec gateSpec, agent model.AgentKind, exePath string, windows bool) map[string]any {
@@ -290,6 +333,12 @@ func buildHookGroup(spec gateSpec, agent model.AgentKind, exePath string, window
 		hookObj["name"] = "agentomniguard-" + string(spec.gate)
 		hookObj["command"] = LauncherFor(agent, exePath, windows) + " " + args
 		hookObj["timeout"] = spec.timeoutSec * 1000 // Gemini CLI uses milliseconds
+	case model.AgentAntigravity:
+		hookObj["command"] = LauncherFor(agent, exePath, windows) + " " + args
+		hookObj["timeout"] = spec.timeoutSec
+		if spec.agyMatcher == "" {
+			return hookObj
+		}
 	case model.AgentCodex:
 		if windows {
 			hookObj["command"] = "agentomniguard " + args
@@ -321,6 +370,13 @@ func removeGateFromEvent(hooksObj map[string]any, eventName string, agent model.
 	for _, rawGrp := range groups {
 		grp, ok := rawGrp.(map[string]any)
 		if !ok {
+			keptGroups = append(keptGroups, rawGrp)
+			continue
+		}
+		if isOwnHook(grp, agent, gate) {
+			continue
+		}
+		if _, grouped := grp["hooks"]; !grouped {
 			keptGroups = append(keptGroups, rawGrp)
 			continue
 		}

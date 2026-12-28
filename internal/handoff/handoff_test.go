@@ -107,3 +107,18 @@ func TestHandoffDoesNotLeakConfiguredPasswords(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityTranscript(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	lines := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>do it</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file"}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","content":"Made 1 replacement"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"I replaced it."}
+`
+	if err := os.WriteFile(file, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractTranscriptExcerpts(file, 6); len(got) != 1 || got[0] != "I replaced it." {
+		t.Errorf("got %q", got)
+	}
+}

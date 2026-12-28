@@ -162,7 +162,7 @@ Global flags:
   --help                 Show help
 
 Commands:
-  hook        Hook entry point invoked by Claude Code, Gemini CLI, or Codex
+  hook        Hook entry point invoked by Claude Code, Gemini CLI, Codex, or Antigravity
   check       Run checks manually against files or uncommitted changes
   install     Install AgentOmniGuard hooks into agent configuration
   uninstall   Remove AgentOmniGuard hooks from agent configuration

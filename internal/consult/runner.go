@@ -44,6 +44,10 @@ func SelectAgent(currentAgent model.AgentKind, cfg config.ConsultConfig, env map
 				return Candidate{Agent: kind, Command: fields}, true
 			}
 		}
+		// "antigravity" on the PATH is the editor, and "agy -p" does not read the question from stdin.
+		if kind == model.AgentAntigravity {
+			continue
+		}
 		exe, found := project.FindOnPath(string(kind), env, windows)
 		if !found {
 			continue

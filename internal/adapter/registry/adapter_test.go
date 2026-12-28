@@ -81,6 +81,12 @@ func TestDetectAgent(t *testing.T) {
 			ok:      true,
 		},
 		{
+			name:    "antigravity stop",
+			payload: map[string]any{"hookEventName": "Stop", "conversationId": "c", "modelName": "gemini-4"},
+			want:    model.AgentAntigravity,
+			ok:      true,
+		},
+		{
 			name:    "env fallback claude",
 			payload: map[string]any{},
 			env:     map[string]string{"CLAUDE_PROJECT_DIR": "/repo"},

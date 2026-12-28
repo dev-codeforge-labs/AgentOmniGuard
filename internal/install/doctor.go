@@ -127,7 +127,7 @@ func RunDoctor(ctx context.Context, projectRoot, userHome, explicitConfig string
 	}
 
 	// 6. Agent hooks
-	for _, agent := range []model.AgentKind{model.AgentClaude, model.AgentGemini, model.AgentCodex} {
+	for _, agent := range model.HookAgents {
 		p, _ := SettingsPath(agent, "project", projectRoot, userHome)
 		doc, exists, err := ReadSettings(p)
 		label := "Hooks (" + agent.DisplayName() + ")"

@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -418,6 +419,30 @@ func TestOnlyChangesToOwnHooksAreTampering(t *testing.T) {
 		guard := NewConfigGuard(state.NewPaths(root), t.TempDir())
 		guard.EnsureBaseline("s")
 		put(c.after)
+		if got := guard.TamperFindings("s"); (len(got) > 0) != c.tampered {
+			t.Errorf("%s: findings = %+v, want tampered = %v", c.name, got, c.tampered)
+		}
+	}
+}
+
+func TestTurningOffAntigravityHooksIsTampering(t *testing.T) {
+	const ours = `"agentomniguard":{%s"Stop":[{"command":"aog hook --agent antigravity --gate end-of-turn"}]}`
+	on, off := "{"+fmt.Sprintf(ours, "")+"}", "{"+fmt.Sprintf(ours, `"enabled":false,`)+"}"
+	for _, c := range []struct {
+		name, after string
+		tampered    bool
+	}{
+		{"another hook added", `{"lint":{"Stop":[{"command":"lint"}]},` + on[1:], false},
+		{"turned off", off, true},
+		{"removed", "{}", true},
+	} {
+		root := t.TempDir()
+		file := filepath.Join(root, ".agents", "hooks.json")
+		_ = os.MkdirAll(filepath.Dir(file), 0o755)
+		_ = os.WriteFile(file, []byte(on), 0o644)
+		guard := NewConfigGuard(state.NewPaths(root), t.TempDir())
+		guard.EnsureBaseline("s")
+		_ = os.WriteFile(file, []byte(c.after), 0o644)
 		if got := guard.TamperFindings("s"); (len(got) > 0) != c.tampered {
 			t.Errorf("%s: findings = %+v, want tampered = %v", c.name, got, c.tampered)
 		}

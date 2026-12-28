@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -44,11 +45,11 @@ func runHook(global GlobalOptions, args []string, ioStreams IO) int {
 		var agentFlag, gateFlag string
 		fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
-		fs.StringVar(&agentFlag, "agent", "", "claude | gemini | codex")
+		fs.StringVar(&agentFlag, "agent", "", "claude | gemini | codex | antigravity")
 		fs.StringVar(&gateFlag, "gate", "", "pre-edit | post-edit | end-of-turn | turn-start")
 		if err := fs.Parse(args); err != nil {
 			if err == flag.ErrHelp {
-				fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard hook [--agent claude|gemini|codex] [--gate pre-edit|post-edit|end-of-turn|turn-start]")
+				fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard hook [--agent claude|gemini|codex|antigravity] [--gate pre-edit|post-edit|end-of-turn|turn-start]")
 				return ExitOK
 			}
 			return ExitOK
@@ -88,8 +89,11 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 	payload, _, payloadErr := adapter.ReadPayload(ioStreams.Stdin, adapter.ReadTimeout)
 
 	root := explicitRoot
+	if kind, _ := adapter.DetectAgent(payload, nil); kind == model.AgentAntigravity && global.ProjectDir == "" {
+		root = "" // it names the project itself: the variables belong to the agent that started agy
+	}
 	if root == "" {
-		root = payloadCwd(payload, userDir)
+		root = adapter.ProjectDir(payload, adapter.ForCurrentOS(), userDir)
 	}
 	paths := state.NewPaths(root)
 	userHome, _ := os.UserHomeDir()
@@ -122,7 +126,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 			}
 		}
 		if kind == "" {
-			evName, _ := adapter.TextField(payload, "hook_event_name")
+			evName, _ := adapter.EventName(payload)
 			logger.Warn("cannot identify agent from payload; failing open", "hook_event_name", evName)
 			return adapter.SilentResponse()
 		}
@@ -135,6 +139,10 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 
 		ctx := adapter.NewParseContext(requestedGate, root, logger.Logger)
 		event, err := agentAdapter.Parse(payload, ctx)
+		if errors.Is(err, adapter.ErrIgnored) {
+			logger.Debug("nothing to do", "agent", kind, "reason", err)
+			return agentAdapter.Render(model.GatePreEdit, model.PassFeedback())
+		}
 		if err != nil {
 			logger.Warn("failed to parse hook payload; failing open", "agent", kind, "error", err)
 			return agentAdapter.RenderInternalError()
@@ -175,7 +183,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		switch event.Gate {
 		case model.GateTurnStart:
 			gate.NewTurnBaseline(paths, gitClient).Record(bgCtx, event.SessionID)
-			return agentAdapter.Render(event.Gate, model.PassFeedback())
+			return agentAdapter.Render(event.Gate, model.PassFeedback(takeNotices(paths, event.SessionID)...))
 
 		case model.GatePreEdit:
 			if trackErr := tracker.SnapshotPreEdit(event); trackErr != nil {
@@ -194,6 +202,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 				LoopHook:    loopGuard.Hook(),
 			}
 			feedback := finishGate(paths, &cfg, logger.Logger, pg.Run(bgCtx, event))
+			feedback.ToolResult = event.ToolResult
 			return agentAdapter.Render(event.Gate, feedback)
 
 		case model.GateEndOfTurn:
@@ -211,6 +220,11 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 			state.Prune(paths, event.SessionID, cfg.State.RetentionDays, time.Now())
 			// Once per turn is enough: POST_EDIT would repeat it after every edit.
 			feedback.UserNotices = append(feedback.UserNotices, configNotices...)
+			if adapter.KeepsNoticesForNextTurn(kind) {
+				if err := keepNotices(paths, event.SessionID, feedback); err != nil {
+					logger.Warn("could not keep the notices for the user", "error", err)
+				}
+			}
 			return agentAdapter.Render(event.Gate, feedback)
 
 		default:
@@ -283,13 +297,4 @@ func resolveExplicitRoot(flagDir string, env map[string]string) string {
 		}
 	}
 	return ""
-}
-
-func payloadCwd(payload map[string]any, fallback string) string {
-	if raw, ok := adapter.TextField(payload, "cwd"); ok {
-		if resolved, err := adapter.ForCurrentOS().Resolve(raw, fallback); err == nil {
-			return resolved
-		}
-	}
-	return fallback
 }

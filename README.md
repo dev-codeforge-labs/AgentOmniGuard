@@ -1,6 +1,6 @@
 # AgentOmniGuard
 
-A fast, single-binary, polyglot quality gate for AI coding agents (**Claude Code**, **Gemini CLI**, and **Codex**).
+A fast, single-binary, polyglot quality gate for AI coding agents (**Claude Code**, **Gemini CLI**, **Codex**, and **Google Antigravity**).
 
 AgentOmniGuard plugs into your agent's hook system. Every time the agent edits code it inspects the change in milliseconds and returns short, ranked, ASCII feedback the agent can act on immediately. At the end of each turn it runs the real compiler and affected tests for only the stacks touched in that turn, catches shell edits invisible to edit hooks, checks dependencies against OSV, and halts stuck agents with a structured handoff.
 
@@ -46,7 +46,7 @@ AgentOmniGuard ships as a **single static binary (`CGO_ENABLED=0`, ~18 MiB)** wi
 Download a release archive for your platform (`windows-amd64`, `linux-amd64`, `linux-arm64`, or `darwin-arm64`) or build from source, put `agentomniguard` on your `PATH`, and initialize your project:
 
 ```bash
-agentomniguard install --agent all      # or: claude | gemini | codex
+agentomniguard install --agent all      # or: claude | gemini | codex | antigravity
 agentomniguard warmup                   # pre-warm polyglot repository index
 agentomniguard doctor                   # verify stacks, toolchains, git, and hooks
 ```
@@ -61,14 +61,14 @@ agentomniguard rules --lang python      # list effective rules for a language
 
 ## Supported Agents
 
-| Capability | Claude Code | Gemini CLI | Codex |
-|---|---|---|---|
-| Hook config file | `.claude/settings.json` | `.gemini/settings.json` | `.codex/hooks.json` |
-| Start of turn (silent tree snapshot) | `UserPromptSubmit` | `BeforeAgent` | `UserPromptSubmit` |
-| Before edit (baseline snapshot) | `PreToolUse` | `BeforeTool` | `PreToolUse` |
-| After edit (`POST_EDIT`) | `PostToolUse` | `AfterTool` | `PostToolUse` |
-| End of turn (`END_OF_TURN`) | `Stop` | `AfterAgent` | `Stop` |
-| Block contract | exit code `2` + stderr report | `{"decision":"deny"}` | `{"decision":"block"}` |
+| Capability | Claude Code | Gemini CLI | Codex | Antigravity (app, IDE, `agy`) |
+|---|---|---|---|---|
+| Hook config file | `.claude/settings.json` | `.gemini/settings.json` | `.codex/hooks.json` | `.agents/hooks.json` |
+| Start of turn (silent tree snapshot) | `UserPromptSubmit` | `BeforeAgent` | `UserPromptSubmit` | first `PreInvocation` |
+| Before edit (baseline snapshot) | `PreToolUse` | `BeforeTool` | `PreToolUse` | `PreToolUse` |
+| After edit (`POST_EDIT`) | `PostToolUse` | `AfterTool` | `PostToolUse` | `PostToolUse` |
+| End of turn (`END_OF_TURN`) | `Stop` | `AfterAgent` | `Stop` | `Stop` |
+| Block contract | exit code `2` + stderr report | `{"decision":"deny"}` | `{"decision":"block"}` | report added to the tool result; `{"decision":"continue"}` at the end |
 
 Shell edits (`sed`, `cat >`, PowerShell `Set-Content`) that bypass edit hooks are automatically caught at `END_OF_TURN` by comparing the git working tree against the start-of-turn snapshot.
 

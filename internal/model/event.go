@@ -42,6 +42,7 @@ type HookEvent struct {
 	Cwd                  string // absolute directory reported by the agent
 	TranscriptPath       string // empty when omitted
 	ToolName             string // raw tool name; empty for END_OF_TURN / TURN_START
+	ToolResult           string // what the tool answered, where the hook can only replace it
 	Changes              []FileChange
 	StopHookActive       bool
 	LastAssistantMessage string
@@ -57,6 +58,7 @@ type AgentFeedback struct {
 	HaltMessage string   // required for HALT
 	UserNotices []string // user-only notices (e.g. newly added suppressions)
 	RingBell    bool     // emit terminalSequence BEL where supported
+	ToolResult  string   // HookEvent.ToolResult, to keep it in the answer
 }
 
 // PassFeedback returns a clean PASS with optional user notices.

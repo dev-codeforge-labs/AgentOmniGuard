@@ -202,7 +202,7 @@ func extractTranscriptExcerpts(path string, maxMessages int) []string {
 func extractAssistantText(obj map[string]any) string {
 	role, _ := obj["role"].(string)
 	typ, _ := obj["type"].(string)
-	if role != "assistant" && typ != "assistant" {
+	if role != "assistant" && typ != "assistant" && typ != "PLANNER_RESPONSE" { // the last one, in Antigravity
 		if msg, ok := obj["message"].(map[string]any); ok {
 			return extractAssistantText(msg)
 		}
