@@ -32,9 +32,9 @@ func runCapture(_ GlobalOptions, args []string, ioStreams IO) int {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
 	fs.SetOutput(ioStreams.Stderr)
 	fs.StringVar(&outDir, "out", "", "Directory to write captured payloads and metadata (required).")
-	fs.StringVar(&agentFlag, "agent", "", "Optional agent hint: claude | gemini | codex.")
+	fs.StringVar(&agentFlag, "agent", "", "Optional agent hint: claude | gemini | codex | antigravity.")
 	fs.Usage = func() {
-		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard capture --out <dir> [--agent claude|gemini|codex]")
+		fmt.Fprintln(ioStreams.Stdout, "Usage: agentomniguard capture --out <dir> [--agent claude|gemini|codex|antigravity]")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -55,8 +55,8 @@ func runCapture(_ GlobalOptions, args []string, ioStreams IO) int {
 
 	if err := os.MkdirAll(outDir, 0o755); err == nil {
 		now := time.Now().UTC()
-		eventName, _ := adapter.TextField(payload, "hook_event_name")
-		toolName, _ := adapter.TextField(payload, "tool_name")
+		eventName, _ := adapter.EventName(payload)
+		toolName, _ := adapter.ToolName(payload)
 
 		stem := buildCaptureStem(now, string(kind), eventName, toolName)
 		_ = os.WriteFile(filepath.Join(outDir, stem+".payload.json"), raw, 0o644)
@@ -74,8 +74,8 @@ func runCapture(_ GlobalOptions, args []string, ioStreams IO) int {
 		}
 	}
 
-	// Gemini CLI requires valid JSON on stdout even for capture.
-	if kind == model.AgentGemini {
+	// Gemini CLI and Antigravity require valid JSON on stdout even for capture.
+	if kind == model.AgentGemini || kind == model.AgentAntigravity {
 		_, _ = io.WriteString(ioStreams.Stdout, "{}\n")
 	}
 	return ExitOK
@@ -109,6 +109,7 @@ func filterAgentEnv(env map[string]string) map[string]string {
 		if !strings.HasPrefix(upper, "CLAUDE_") &&
 			!strings.HasPrefix(upper, "GEMINI_") &&
 			!strings.HasPrefix(upper, "CODEX_") &&
+			!strings.HasPrefix(upper, "ANTIGRAVITY_") &&
 			!strings.HasPrefix(upper, "AGENTOMNIGUARD_") {
 			continue
 		}

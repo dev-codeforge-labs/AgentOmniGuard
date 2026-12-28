@@ -14,19 +14,31 @@ Global flags:
 
 | Command | Purpose |
 |---|---|
-| `install --agent claude\|gemini\|codex\|all [--scope project\|user] [--pre-edit auto\|always\|never] [--command <path>] [--dry-run]` | Writes hook entries into `.claude/settings.json`, `.gemini/settings.json`, and/or `.codex/hooks.json` without clobbering existing user hooks. |
-| `uninstall --agent claude\|gemini\|codex\|all [--scope project\|user]` | Cleanly removes AgentOmniGuard hook entries. |
+| `install --agent claude\|gemini\|codex\|antigravity\|all [--scope project\|user] [--pre-edit auto\|always\|never] [--command <path>] [--dry-run]` | Writes hook entries into `.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, and/or `.agents/hooks.json` without clobbering existing user hooks. |
+| `uninstall --agent claude\|gemini\|codex\|antigravity\|all [--scope project\|user]` | Cleanly removes AgentOmniGuard hook entries. |
 | `warmup` | Scans the repository once and caches detected stacks and metadata in `.agentomniguard/cache/index.json`. |
 | `doctor` | Checks git status/ownership, installed hooks, detected stacks, and available language toolchains (`mvn`, `gradle`, `go`, `dotnet`, `python`, `pytest`, `cargo`, `tsc`, `ng`, etc.). |
 | `check [--full] [--format text\|md\|json\|sarif] [--output <file>] [<paths>...]` | Runs the fast checks on the named files and folders, or on every uncommitted change, compared with `git HEAD`. `--full` runs the end-of-turn checks (build, affected tests, OSV) on every uncommitted change. Flags go before the paths. |
 | `rules [--lang <stack>] [--category <category>] [--enabled]` | Prints all registered rules with their effective severity, gate, and enabled status. |
-| `hook --agent claude\|gemini\|codex` | Hook entry point invoked automatically by the coding agent. |
+| `hook --agent claude\|gemini\|codex\|antigravity` | Hook entry point invoked automatically by the coding agent. |
 | `capture [--out <dir>]` | Captures raw hook payloads and redacted environment variables for debugging. |
-| `handoff [--session <id>] [--consult claude\|gemini\|codex]` | Generates `AI_HANDOFF_CONTEXT.md` on demand, and optionally asks a second model about it. |
+| `handoff [--session <id>] [--consult claude\|gemini\|codex\|antigravity]` | Generates `AI_HANDOFF_CONTEXT.md` on demand, and optionally asks a second model about it. |
 | `state clear [--session <id> \| --all]` | Resets `.agentomniguard/` session ledgers, baselines, and loop counters. |
 | `baseline reset [--session <id>]` | Re-snapshots current file contents as the new baseline. |
 
 Exit codes of `check`: `0` nothing blocks, `1` blocking findings, `2` wrong options or paths, `3` invalid configuration, `4` the uncommitted changes cannot be listed (for example, outside a git repository without naming files), `5` internal error. A run that could not check everything says so: the verdict reads `PASS, NOT FULLY VERIFIED` or `NOT VERIFIED - nothing was checked`, and the reasons are under `Not verified` (`unverified` in JSON). The exit code does not change.
+
+## Google Antigravity
+
+`install --agent antigravity` writes `.agents/hooks.json`, which the Antigravity app, its IDE and the `agy` CLI read (`~/.gemini/config/hooks.json` with `--scope user`). Its hooks offer less than those of the other agents, so some things work differently:
+
+- After an edit, the report is added to the result of the tool. At the end of the turn, a blocking report makes the agent continue.
+- Antigravity shows no message of a hook to the user. What you should know about a turn (checks that could not be done, an invalid configuration, a halted session) is told by the agent at the start of your next message. It is also in `.agentomniguard/logs/agentomniguard.log`, and a halted session sends a notification.
+- Advisory findings of the end of the turn are not shown. Run `agentomniguard check --full` to see them.
+- The edits of subagents are checked as they are made, and compiled and tested when the main conversation ends its turn.
+- Nothing runs when a turn is canceled or ends with an error or a limit. The next turn checks those edits.
+- With several workspace folders, only the one that holds the working directory is checked.
+- Antigravity is not used for second opinions (`consult`), because `agy -p` does not read the question from its input.
 
 ## Environment Variables
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 )
 
@@ -25,6 +26,15 @@ const (
 	// InternalErrorMessage is emitted in systemMessage on fail-open internal errors.
 	InternalErrorMessage = "AgentOmniGuard internal error, check .agentomniguard/logs/agentomniguard.log"
 )
+
+// ErrIgnored is wrapped by Parse for an event that needs no gate, such as the end of a subagent.
+var ErrIgnored = errors.New("event ignored")
+
+// KeepsNoticesForNextTurn reports whether the hooks of kind cannot show anything to the user when a
+// turn ends, so that notices have to be told by the agent when the next one starts.
+func KeepsNoticesForNextTurn(kind model.AgentKind) bool {
+	return kind == model.AgentAntigravity
+}
 
 // Adapter translates between one AI coding CLI's hook protocol and internal domain types.
 type Adapter interface {
@@ -246,23 +256,57 @@ func HasNonNull(m map[string]any, key string) bool {
 }
 
 func SessionID(m map[string]any) string {
-	if s, ok := TextField(m, "session_id"); ok {
+	// Antigravity gives subagents a conversation of their own under the same root.
+	if s, ok := FirstTextField(m, "session_id", "rootConversationId", "conversationId"); ok {
 		return s
 	}
 	return model.UnknownSession
 }
 
 func ResolveCwd(m map[string]any, ctx ParseContext) string {
-	if raw, ok := TextField(m, "cwd"); ok {
-		if resolved, err := ctx.Paths.Resolve(raw, ctx.FallbackCwd); err == nil {
-			return resolved
-		}
+	if resolved, ok := payloadPath(m["cwd"], ctx.Paths, ctx.FallbackCwd); ok {
+		return resolved
 	}
 	return ctx.FallbackCwd
 }
 
+// ProjectDir returns the folder of the project a payload is about: the workspace of Antigravity that
+// holds its working directory, or that directory.
+func ProjectDir(m map[string]any, paths PathNormalizer, fallback string) string {
+	cwd, hasCwd := payloadPath(m["cwd"], paths, fallback)
+	workspaces, _ := m["workspacePaths"].([]any)
+	first := ""
+	for _, raw := range workspaces {
+		dir, ok := payloadPath(raw, paths, fallback)
+		if !ok {
+			continue
+		}
+		if _, inside := relpath.Within(dir, cwd); hasCwd && (inside || dir == cwd) {
+			return dir
+		}
+		if first == "" {
+			first = dir
+		}
+	}
+	switch {
+	case hasCwd:
+		return cwd
+	case first != "":
+		return first
+	case filepath.Base(fallback) == ".agents": // Antigravity runs hooks next to their hooks.json
+		return filepath.Dir(fallback)
+	}
+	return fallback
+}
+
+func payloadPath(raw any, paths PathNormalizer, base string) (string, bool) {
+	text, _ := raw.(string)
+	resolved, err := paths.Resolve(text, base)
+	return resolved, err == nil
+}
+
 func ResolveTranscriptPath(m map[string]any, ctx ParseContext, cwd string) string {
-	raw, ok := TextField(m, "transcript_path")
+	raw, ok := FirstTextField(m, "transcript_path", "transcriptPath")
 	if !ok {
 		return ""
 	}
@@ -273,6 +317,19 @@ func ResolveTranscriptPath(m map[string]any, ctx ParseContext, cwd string) strin
 	return resolved
 }
 
+// EventName returns the name of the hook event.
+func EventName(m map[string]any) (string, bool) {
+	return FirstTextField(m, "hook_event_name", "hookEventName")
+}
+
+// ToolName returns the name of the tool that a tool event is about.
+func ToolName(m map[string]any) (string, bool) {
+	if s, ok := TextField(m, "tool_name"); ok {
+		return s, true
+	}
+	return TextField(MapField(m, "toolCall"), "name")
+}
+
 // GateResolver maps hook_event_name to GateKind, letting the payload event win over --gate.
 type GateResolver struct {
 	Agent  model.AgentKind
@@ -280,7 +337,7 @@ type GateResolver struct {
 }
 
 func (g GateResolver) Resolve(payload map[string]any, ctx ParseContext) (model.GateKind, error) {
-	eventName, hasEvent := TextField(payload, "hook_event_name")
+	eventName, hasEvent := EventName(payload)
 	if hasEvent {
 		if resolved, ok := g.Events[eventName]; ok {
 			if ctx.RequestedGate != "" && ctx.RequestedGate != resolved && ctx.Logger != nil {
@@ -301,8 +358,11 @@ func (g GateResolver) Resolve(payload map[string]any, ctx ParseContext) (model.G
 
 // DetectAgent identifies the agent from payload signals (preferred) or env tie-breakers.
 func DetectAgent(payload map[string]any, env map[string]string) (model.AgentKind, bool) {
-	eventName, _ := TextField(payload, "hook_event_name")
-	toolName, _ := TextField(payload, "tool_name")
+	if HasNonNull(payload, "conversationId") {
+		return model.AgentAntigravity, true
+	}
+	eventName, _ := EventName(payload)
+	toolName, _ := ToolName(payload)
 
 	if toolName == "apply_patch" || HasNonNull(payload, "turn_id") {
 		return model.AgentCodex, true

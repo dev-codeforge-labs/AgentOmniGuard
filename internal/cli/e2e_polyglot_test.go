@@ -105,7 +105,7 @@ func TestE2EPolyglotInstallWarmupDoctorUninstall(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("install --agent all failed (code=%d): %s %s", code, stdout.String(), stderr.String())
 	}
-	for _, rel := range []string{".claude/settings.json", ".gemini/settings.json", ".codex/hooks.json"} {
+	for _, rel := range []string{".claude/settings.json", ".gemini/settings.json", ".codex/hooks.json", ".agents/hooks.json"} {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("expected hook config %s to exist: %v", rel, err)
 		}

@@ -13,7 +13,7 @@
 
 ## 1. Purpose & Hard Principles
 
-**AgentOmniGuard** is a polyglot, deterministic quality gate for AI coding agents (**Claude Code**, **Gemini CLI**, **Codex**). Migrated from JavaGuardCLI v1.0.0 to Go, it brings instant native startup (~5–15 ms) and multi-stack / monorepo support across backend and frontend ecosystems.
+**AgentOmniGuard** is a polyglot, deterministic quality gate for AI coding agents (**Claude Code**, **Gemini CLI**, **Codex**, **Google Antigravity**). Migrated from JavaGuardCLI v1.0.0 to Go, it brings instant native startup (~5–15 ms) and multi-stack / monorepo support across backend and frontend ecosystems.
 
 ### Hard principles (carried directly from JavaGuardCLI v1.0.0)
 1. **Never modifies analyzed source code.** Read, analyze, build, test, and report only.
@@ -47,19 +47,20 @@ A single repository may contain multiple language stacks simultaneously (e.g. `b
 
 ---
 
-## 3. Hook Contracts (4 Gates × 3 Agents)
+## 3. Hook Contracts (4 Gates × 4 Agents)
 
-| Gate | CLI Flag | Claude Code | Gemini CLI | Codex | Purpose |
-|---|---|---|---|---|---|
-| `PRE_EDIT` | `pre-edit` | `PreToolUse` (`Edit\|Write\|MultiEdit`) | `BeforeTool` (`write_file\|replace`) | `PreToolUse` (`^apply_patch$`) | Optional pre-edit baseline snapshot. Silent, always PASS. |
-| `POST_EDIT` | `post-edit` | `PostToolUse` (`Edit\|Write\|MultiEdit`) | `AfterTool` (`write_file\|replace`) | `PostToolUse` (`^apply_patch$`) | Fast AST + security + reliability + test-integrity checks. |
-| `END_OF_TURN` | `end-of-turn` | `Stop` | `AfterAgent` | `Stop` | Full build, affected tests, deep checks, shell-edit catch-up. |
-| `TURN_START` | `turn-start` | `UserPromptSubmit` | `BeforeAgent` | `UserPromptSubmit` | Snapshot dirty working-tree hashes for shell-edit detection. Silent, always PASS. |
+| Gate | CLI Flag | Claude Code | Gemini CLI | Codex | Antigravity | Purpose |
+|---|---|---|---|---|---|---|
+| `PRE_EDIT` | `pre-edit` | `PreToolUse` (`Edit\|Write\|MultiEdit`) | `BeforeTool` (`write_file\|replace`) | `PreToolUse` (`^apply_patch$`) | `PreToolUse` (`write_file\|edit_file`) | Optional pre-edit baseline snapshot. Silent, always PASS. |
+| `POST_EDIT` | `post-edit` | `PostToolUse` (`Edit\|Write\|MultiEdit`) | `AfterTool` (`write_file\|replace`) | `PostToolUse` (`^apply_patch$`) | `PostToolUse` (`write_file\|edit_file`) | Fast AST + security + reliability + test-integrity checks. |
+| `END_OF_TURN` | `end-of-turn` | `Stop` | `AfterAgent` | `Stop` | `Stop` | Full build, affected tests, deep checks, shell-edit catch-up. |
+| `TURN_START` | `turn-start` | `UserPromptSubmit` | `BeforeAgent` | `UserPromptSubmit` | `PreInvocation` (`invocationNum` 0) | Snapshot dirty working-tree hashes for shell-edit detection. Silent, always PASS. |
 
 ### Output Channels
 - **Claude Code:** PASS = empty stdout, exit 0. ADVISE = JSON (`hookSpecificOutput` on POST_EDIT, `systemMessage` on END_OF_TURN), exit 0. BLOCK = exit 2 + report on stderr (+ optional JSON `systemMessage`/`terminalSequence` on stdout). HALT = `{"continue":false,...}`, exit 0.
 - **Gemini CLI:** Always exit 0 + single-line JSON stdout (`{}` for PASS, `{"decision":"deny","reason":...}` for BLOCK).
 - **Codex:** Always exit 0 (empty stdout for PASS, `{"decision":"block","reason":...}` for BLOCK).
+- **Antigravity:** Always exit 0 + JSON stdout (`{}` for PASS). POST_EDIT = `{"overwriteResult":"<original result> <report>"}`. END_OF_TURN BLOCK = `{"decision":"continue","reason":...}`; HALT = `{}`, which lets it stop. User notices wait for the next TURN_START (`injectSteps`).
 
 ---
 
@@ -89,6 +90,7 @@ internal/
   adapter/                   # AgentAdapter, AgentDetector, PathNormalizer, HookOutputRenderer
     claude/                  # Claude Code hook protocol
     gemini/                  # Gemini CLI hook protocol
+    antigravity/             # Google Antigravity hook protocol
     codex/                   # Codex hook protocol + apply_patch parser
   proc/                      # OS-safe ProcessRunner (UTF-8, bounded buffer, timeout, process-tree kill)
   project/                   # Polyglot stack/module/framework discovery
@@ -105,7 +107,7 @@ internal/
   handoff/                   # AI_HANDOFF_CONTEXT.md builder, transcript extractor, redactor, AI_SOLUTION.md pickup
   consult/                   # Detached read-only second-model consultation runner
   notify/                    # Terminal bell, OS sound/toast, ntfy
-  install/                   # Hook config merger/uninstaller + doctor checks for Claude, Gemini, Codex
+  install/                   # Hook config merger/uninstaller + doctor checks for Claude, Gemini, Codex, Antigravity
   lang/                      # Language Analyzer & BuildRunner interfaces + stack registry
     java/                    # Full JavaGuardCLI v1.0.0 parity (AST, Spring/JPA, HTTP/API, TST, Maven/Gradle, JUnit XML)
     golang/                  # Go analyzer & build/test runner

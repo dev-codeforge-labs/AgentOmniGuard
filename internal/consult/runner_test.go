@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
@@ -41,5 +43,24 @@ func TestOnlyALiveConsultationBlocksAnother(t *testing.T) {
 	}
 	if err := run(); err != nil {
 		t.Fatalf("an abandoned lock still blocks: %v", err)
+	}
+}
+
+// "antigravity" on the PATH is the editor: starting it would open a window instead of answering.
+func TestAntigravityIsNotConsultedByDefault(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"antigravity", "antigravity.exe"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.ConsultConfig{Enabled: true, Order: []string{"antigravity"}}
+	env := map[string]string{"PATH": dir, "PATHEXT": ".EXE"}
+	if c, ok := SelectAgent(model.AgentClaude, cfg, env, IsWindows()); ok {
+		t.Errorf("selected %+v", c)
+	}
+	cfg.Commands = map[string]string{"antigravity": "my-wrapper --ask"}
+	if c, ok := SelectAgent(model.AgentClaude, cfg, env, IsWindows()); !ok || c.Command[0] != "my-wrapper" {
+		t.Errorf("the configured command was not used: %+v", c)
 	}
 }

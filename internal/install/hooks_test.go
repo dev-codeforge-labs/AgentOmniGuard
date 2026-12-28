@@ -69,3 +69,49 @@ func TestMergeAndUninstallHooksIdempotentAndWindowsCallOperator(t *testing.T) {
 		t.Error("fresh Codex Windows install falsely flagged for missing '&'")
 	}
 }
+
+// The file has named groups instead of "hooks", and lists the hooks of Stop and PreInvocation directly.
+func TestAntigravityHooksFile(t *testing.T) {
+	foreign := map[string]any{"lint": map[string]any{
+		"enabled": false,
+		"Stop":    []any{map[string]any{"command": "echo foreign"}},
+	}}
+	first := MergeHooks(foreign, model.AgentAntigravity, `C:\my tools\aog.exe`, true, true)
+	first["agentomniguard"].(map[string]any)["enabled"] = false
+	if got := InstalledGates(first, model.AgentAntigravity); len(got) != 0 {
+		t.Errorf("hooks turned off count as installed: %v", got)
+	}
+	again := MergeHooks(first, model.AgentAntigravity, `C:\my tools\aog.exe`, true, true)
+	if got := InstalledGates(again, model.AgentAntigravity); len(got) != 4 {
+		t.Errorf("gates = %v, want 4", got)
+	}
+	ours := again["agentomniguard"].(map[string]any)
+	for _, event := range []string{"PreToolUse", "PostToolUse"} {
+		group := getSlice(ours[event])[0].(map[string]any)
+		if group["matcher"] != "write_file|edit_file" || len(getSlice(group["hooks"])) != 1 {
+			t.Errorf("%s = %v", event, group)
+		}
+	}
+	for event, gate := range map[string]string{"PreInvocation": "turn-start", "Stop": "end-of-turn"} {
+		list := getSlice(ours[event])
+		want := `"C:/my tools/aog.exe" hook --agent antigravity --gate ` + gate // cmd.exe: no "&"
+		if len(list) != 1 || list[0].(map[string]any)["command"] != want {
+			t.Errorf("%s = %v, want one hook with %s", event, list, want)
+		}
+	}
+	if stop := getSlice(ours["Stop"])[0].(map[string]any); stop["timeout"] != float64(600) && stop["timeout"] != 600 {
+		t.Errorf("timeout = %v, want 600 seconds", stop["timeout"])
+	}
+	left, _ := json.Marshal(UninstallHooks(again, model.AgentAntigravity))
+	if want, _ := json.Marshal(foreign); string(left) != string(want) {
+		t.Errorf("after uninstall: %s, want %s", left, want)
+	}
+}
+
+func TestAntigravityUserScope(t *testing.T) {
+	for scope, want := range map[string]string{"user": "home/.gemini/config/hooks.json", "project": "repo/.agents/hooks.json"} {
+		if got, err := SettingsPath(model.AgentAntigravity, scope, "repo", "home"); err != nil || strings.ReplaceAll(got, `\`, "/") != want {
+			t.Errorf("%s: %q, %v", scope, got, err)
+		}
+	}
+}
