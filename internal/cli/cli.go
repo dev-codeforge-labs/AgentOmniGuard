@@ -131,6 +131,8 @@ func Run(args []string, ioStreams IO) int {
 		return runWarmup(global, cmdArgs, ioStreams)
 	case "handoff":
 		return runHandoff(global, cmdArgs, ioStreams)
+	case "consult":
+		return runConsult(global, cmdArgs, ioStreams)
 	case "rules":
 		return runRules(global, cmdArgs, ioStreams)
 	case "state":

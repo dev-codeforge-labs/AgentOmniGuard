@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -140,11 +141,16 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 
 	// 2. Per-stack compile -> affected tests (only for stacks touched in this turn).
 	affectedStacks := repo.AffectedStacks(changedRel)
+	affectedStacks = append(affectedStacks, repo.DependentTestStacks(affectedStacks)...)
 	allCompiled := true
+	broken := make(map[string]bool) // .NET projects that do not compile
 	for _, st := range affectedStacks {
 		if runCtx.Err() != nil {
 			notes = append(notes, "Some builds/tests were skipped: time budget exhausted (end-of-turn).")
 			break
+		}
+		if slices.ContainsFunc(st.References, func(ref string) bool { return broken[ref] }) {
+			continue // it would only repeat the errors of the project it references
 		}
 		runner, ok := reg.BuildRunnerFor(st.Kind, g.Config)
 		if !ok {
@@ -161,6 +167,7 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 		allFindings = append(allFindings, compileOut.Findings...)
 		if !compileOut.CompileOK {
 			allCompiled = false
+			broken[st.RelRoot] = st.Kind == project.StackCSharp
 			continue
 		}
 		if g.Config == nil || g.Config.Tests.Scope != "none" {
@@ -233,7 +240,10 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 				notes = append(notes, "Deep analyzer "+da.Name()+" error: "+err.Error())
 				continue
 			}
-			allFindings = append(allFindings, change.ApplyConfigPolicy(fnd, g.Config)...)
+			fnd = slices.DeleteFunc(change.ApplyConfigPolicy(fnd, g.Config), func(f model.Finding) bool {
+				return change.InBuildOutput(g.Paths.ProjectRoot(), f.File)
+			})
+			allFindings = append(allFindings, fnd...)
 		}
 	}
 
@@ -335,7 +345,7 @@ func (g *EndOfTurnGate) now() time.Time {
 func filterFilesForStack(relPaths []string, st project.Stack) []string {
 	var out []string
 	for _, p := range relPaths {
-		if st.ContainsFile(p) {
+		if st.CoversFile(p) {
 			out = append(out, p)
 		}
 	}

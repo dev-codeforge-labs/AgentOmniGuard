@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
@@ -23,8 +24,16 @@ import (
 
 // BuildRunner implements lang.BuildRunner for C#/.NET using `dotnet build` and `dotnet test --logger trx`.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.dotnet.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Dotnet.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a .NET BuildRunner backed by r.
@@ -66,6 +75,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 		if noRestore {
 			args = append(args, "--no-restore")
 		}
+		args = append(args, b.extraArgs...)
 		return b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	}
 
@@ -143,6 +153,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if filter != "" {
 		args = append(args, "--filter", filter)
 	}
+	args = append(args, b.extraArgs...)
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
@@ -157,7 +168,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".trx") {
 			if data, err := os.ReadFile(filepath.Join(tmpDir, e.Name())); err == nil {
-				findings = append(findings, ParseTRX(data, stack.RelRoot)...)
+				findings = append(findings, ParseTRX(data, stack.AbsRoot, stack.RelRoot)...)
 			}
 		}
 	}
@@ -253,7 +264,7 @@ func ParseMSBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Findi
 			col, _ := strconv.Atoi(m[3])
 			code := m[4]
 			msg := fmt.Sprintf("%s: %s", code, strings.TrimSpace(m[5]))
-			rel := normalizeCSPath(m[1], stackAbsRoot)
+			rel := normalizeCSPath(m[1], stackAbsRoot, stackRelRoot)
 			out = append(out, model.Finding{
 				RuleID:      "AOG-COMP-001",
 				Title:       "C# compilation error",
@@ -292,10 +303,10 @@ type trxTestOutput struct {
 	} `xml:"ErrorInfo"`
 }
 
-var reCSStackFileLine = regexp.MustCompile(`in\s+([^\r\n:]+\.cs):line\s+(\d+)`)
+var reCSStackFileLine = regexp.MustCompile(`in\s+((?:[A-Za-z]:)?[^\r\n:]+\.cs):line\s+(\d+)`)
 
 // ParseTRX parses a .NET TRX XML test results file into BLOCKER AOG-TEST-001 findings.
-func ParseTRX(data []byte, stackRelRoot string) []model.Finding {
+func ParseTRX(data []byte, stackAbsRoot, stackRelRoot string) []model.Finding {
 	var run trxTestRun
 	if err := xml.Unmarshal(data, &run); err != nil {
 		return nil
@@ -309,9 +320,17 @@ func ParseTRX(data []byte, stackRelRoot string) []model.Finding {
 		stack := strings.TrimSpace(r.Output.ErrorInfo.StackTrace)
 		file := relOrDefault(stackRelRoot, r.TestName)
 		lineNo := 0
-		if m := reCSStackFileLine.FindStringSubmatch(stack); m != nil {
-			file = filepath.ToSlash(m[1])
-			lineNo, _ = strconv.Atoi(m[2])
+		inProject := project.Stack{RelRoot: stackRelRoot}
+		for i, m := range reCSStackFileLine.FindAllStringSubmatch(stack, -1) {
+			frame := normalizeCSPath(m[1], stackAbsRoot, stackRelRoot)
+			own := !filepath.IsAbs(frame) && inProject.ContainsFile(frame)
+			if i == 0 || own {
+				file = frame
+				lineNo, _ = strconv.Atoi(m[2])
+			}
+			if own { // the test itself says more than the code or the library where it failed
+				break
+			}
 		}
 		fullMsg := fmt.Sprintf("Test %s failed: %s", r.TestName, msg)
 		out = append(out, model.Finding{
@@ -349,11 +368,15 @@ func summarizeDotnetFailure(out string) string {
 	return "dotnet command failed."
 }
 
-func normalizeCSPath(raw, stackAbsRoot string) string {
+// normalizeCSPath returns the path of a tool from the root of the repository, or as it is when the
+// file is somewhere else.
+func normalizeCSPath(raw, stackAbsRoot, stackRelRoot string) string {
 	p := strings.TrimSpace(raw)
 	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return filepath.ToSlash(rel)
+		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil {
+			if rel = filepath.Join(filepath.FromSlash(stackRelRoot), rel); !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel)
+			}
 		}
 	}
 	return filepath.ToSlash(p)

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
@@ -23,8 +24,16 @@ import (
 // BuildRunner implements lang.BuildRunner for TypeScript / JavaScript using `tsc --noEmit`
 // and Vitest / Jest JSON reporting.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.node.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Node.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a TypeScript/JS BuildRunner backed by r.
@@ -205,10 +214,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	args := append([]string{}, cmd...)
 	if runnerKind == "vitest" {
-		args = append(args, "run", "--reporter=json", "--outputFile="+jsonOut)
+		args = append(append(args, "run", "--reporter=json", "--outputFile="+jsonOut), b.extraArgs...)
 		args = append(args, selected...)
 	} else {
-		args = append(args, "--json", "--outputFile="+jsonOut, "--ci")
+		args = append(append(args, "--json", "--outputFile="+jsonOut, "--ci"), b.extraArgs...)
 		args = append(args, selected...)
 	}
 

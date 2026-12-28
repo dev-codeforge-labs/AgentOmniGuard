@@ -36,6 +36,16 @@ type Guard struct {
 	Notifier notify.Notifier
 	Env      map[string]string
 	Now      func() time.Time
+	// Consult starts a second-model consultation and returns without waiting for the answer, which a
+	// later run picks up. Without it the agent is never told to expect a second opinion.
+	Consult func(ConsultRequest) error
+}
+
+// ConsultRequest describes the consultation that Guard.Consult has to start.
+type ConsultRequest struct {
+	SessionID   string
+	Agent       model.AgentKind // the agent that is stuck
+	HandoffPath string
 }
 
 // NewGuard constructs a LoopGuard for the given project paths and config.
@@ -106,7 +116,7 @@ func (g *Guard) Apply(ctx context.Context, res model.GateResult, event model.Hoo
 	settings := SettingsFromConfig(g.Config)
 
 	consultAvail := false
-	if g.Config != nil && g.Config.Consult.Enabled {
+	if g.Consult != nil && g.Config != nil && g.Config.Consult.Enabled {
 		_, consultAvail = consult.SelectAgent(event.Agent, g.Config.Consult, g.Env, consult.IsWindows())
 	}
 
@@ -122,28 +132,23 @@ func (g *Guard) Apply(ctx context.Context, res model.GateResult, event model.Hoo
 			Guidance: StrategyHint(dec.Detector, dec.Attempts, res.Blocking),
 		}
 	case ActionConsult:
+		guidance := "A second opinion has been requested in the background. Wait or try a genuinely different approach rather than repeating the same edit."
+		if dec.Escalated { // later runs at this level are still waiting for the same answer
+			if err := g.requestConsultation(res, event, touched, dec, now); err == nil {
+				st.LatestHandoff = now
+			} else {
+				st.Episodes[event.Gate] = ConsultationFailed(dec.Next)
+				guidance = StrategyHint(dec.Detector, dec.Attempts, res.Blocking)
+			}
+		}
 		res.Escalation = &model.Escalation{
 			Level:    dec.Level,
 			Detector: dec.Detector,
 			Attempts: dec.Attempts,
-			Guidance: "A second opinion has been requested in the background. Wait or try a genuinely different approach rather than repeating the same edit.",
+			Guidance: guidance,
 		}
 	case ActionHalt:
-		repo, _ := project.Detect(g.Paths.ProjectRoot())
-		handoffPath, _ := handoff.BuildAndWrite(handoff.Request{
-			Paths:          g.Paths,
-			Config:         g.Config,
-			SessionID:      event.SessionID,
-			AgentName:      event.Agent.DisplayName(),
-			Gate:           event.Gate,
-			Detector:       dec.Detector,
-			Attempts:       dec.Attempts,
-			Blocking:       res.Blocking,
-			TouchedFiles:   touched,
-			TranscriptPath: event.TranscriptPath,
-			Repo:           repo,
-			Now:            now,
-		})
+		handoffPath, _ := g.writeHandoff(g.Config, res, event, touched, dec, now)
 		st.LatestHandoff = now
 		res.Verdict = model.VerdictHalt
 		res.Escalation = &model.Escalation{
@@ -165,6 +170,64 @@ func (g *Guard) Apply(ctx context.Context, res model.GateResult, event model.Hoo
 
 	g.saveEscalation(event.SessionID, st)
 	return res
+}
+
+func (g *Guard) writeHandoff(
+	cfg *config.Config,
+	res model.GateResult,
+	event model.HookEvent,
+	touched map[string]string,
+	dec Decision,
+	now time.Time,
+) (string, error) {
+	repo, _ := project.Detect(g.Paths.ProjectRoot())
+	return handoff.BuildAndWrite(handoff.Request{
+		Paths:          g.Paths,
+		Config:         cfg,
+		SessionID:      event.SessionID,
+		AgentName:      event.Agent.DisplayName(),
+		Gate:           event.Gate,
+		Detector:       dec.Detector,
+		Attempts:       dec.Attempts,
+		Blocking:       res.Blocking,
+		TouchedFiles:   touched,
+		TranscriptPath: event.TranscriptPath,
+		Repo:           repo,
+		Now:            now,
+	})
+}
+
+func (g *Guard) requestConsultation(
+	res model.GateResult,
+	event model.HookEvent,
+	touched map[string]string,
+	dec Decision,
+	now time.Time,
+) error {
+	cfg := *g.Config
+	cfg.Handoff.CopyToProjectRoot = false // that copy tells people that the session was halted
+	path, err := g.writeHandoff(&cfg, res, event, touched, dec, now)
+	if err != nil {
+		return err
+	}
+	return g.Consult(ConsultRequest{SessionID: event.SessionID, Agent: event.Agent, HandoffPath: path})
+}
+
+// RecordConsultationFailure makes the next blocked run halt instead of waiting for an answer that
+// will not come.
+func (g *Guard) RecordConsultationFailure(sessionID string) {
+	lock, err := change.AcquireLock(filepath.Join(g.Paths.SessionDir(sessionID), ".loop.lock"), change.DefaultLockTimeout)
+	if err != nil {
+		return
+	}
+	defer lock.Release()
+	st := g.loadEscalation(sessionID)
+	for kind, ep := range st.Episodes {
+		if ep.Consultation == ConsultRequested {
+			st.Episodes[kind] = ConsultationFailed(ep)
+		}
+	}
+	g.saveEscalation(sessionID, st)
 }
 
 func (g *Guard) escalationFile(sessionID string) string {

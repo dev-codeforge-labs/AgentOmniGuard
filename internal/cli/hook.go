@@ -93,12 +93,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 	}
 	paths := state.NewPaths(root)
 	userHome, _ := os.UserHomeDir()
-	cfgGuard := gate.NewConfigGuard(paths, userHome)
-	if global.ConfigPath != "" {
-		if abs, err := filepath.Abs(global.ConfigPath); err == nil {
-			cfgGuard.ExplicitFile = abs
-		}
-	}
+	cfgGuard := newConfigGuard(global, paths, userHome)
 	// A marker created after the session was first seen is the agent's doing: keep checking and
 	// let ConfigGuard report it.
 	if paths.HasDisabledMarker() && !cfgGuard.HasBaseline(adapter.SessionID(payload)) {
@@ -150,16 +145,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		cfg := config.Default()
 		var configNotices []string
 		if event.Gate != model.GatePreEdit && event.Gate != model.GateTurnStart {
-			src := config.DefaultSources(root, userHome, ioStreams.Env)
-			src.Explicit = global.ConfigPath
-			if cfgGuard.HasBaseline(event.SessionID) {
-				// Always read from the frozen session copies so mid-session agent edits cannot disable rules.
-				src.ProjectFile = cfgGuard.FrozenProjectFile(event.SessionID)
-				src.UserFile = cfgGuard.FrozenUserFile(event.SessionID)
-				if frozen := cfgGuard.FrozenExplicitFile(event.SessionID); frozen != "" {
-					src.Explicit = frozen
-				}
-			}
+			src := sessionSources(global, root, userHome, ioStreams.Env, cfgGuard, event.SessionID)
 			loaded, cfgErr := config.Load(src)
 			if cfgErr != nil {
 				logger.Warn("invalid configuration in hook mode; falling back to defaults", "error", cfgErr)
@@ -183,6 +169,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		gitClient := change.NewGitClient(runner, root, 5*time.Second)
 		tracker := change.NewTracker(paths, gitClient)
 		loopGuard := loop.NewGuard(paths, &cfg, notify.NewSystemNotifier(cfg.Notify, runner), ioStreams.Env)
+		loopGuard.Consult = launchConsultation(global, root)
 		bgCtx := context.Background()
 
 		switch event.Gate {
@@ -206,9 +193,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 				ConfigGuard: cfgGuard,
 				LoopHook:    loopGuard.Hook(),
 			}
-			result := pg.Run(bgCtx, event)
-			logNotes(logger.Logger, result)
-			feedback := report.RenderAgent(result, cfg.Report)
+			feedback := finishGate(paths, &cfg, logger.Logger, pg.Run(bgCtx, event))
 			return agentAdapter.Render(event.Gate, feedback)
 
 		case model.GateEndOfTurn:
@@ -222,9 +207,8 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 				LoopHook:    loopGuard.Hook(),
 				Env:         ioStreams.Env,
 			}
-			result := eot.Run(bgCtx, event)
-			logNotes(logger.Logger, result)
-			feedback := report.RenderAgent(result, cfg.Report)
+			feedback := finishGate(paths, &cfg, logger.Logger, eot.Run(bgCtx, event))
+			state.Prune(paths, event.SessionID, cfg.State.RetentionDays, time.Now())
 			// Once per turn is enough: POST_EDIT would repeat it after every edit.
 			feedback.UserNotices = append(feedback.UserNotices, configNotices...)
 			return agentAdapter.Render(event.Gate, feedback)
@@ -263,6 +247,23 @@ func invalidConfigNotice(err error, src config.Sources, explicit string) string 
 	}
 	return "AgentOmniGuard is ignoring your configuration and using its defaults, because it is invalid: " +
 		strings.Join(parts, "; ") + ". Fix it and start a new session."
+}
+
+// finishGate leaves the traces of a gate run and turns its result into the answer for the agent.
+func finishGate(paths state.Paths, cfg *config.Config, logger *slog.Logger, result model.GateResult) model.AgentFeedback {
+	logNotes(logger, result)
+	if cfg.Report.SARIF {
+		doc, err := report.RenderSARIF(append(append([]model.Finding{}, result.Blocking...), result.Advisory...), Version)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(paths.ReportsDir(), "last-report.sarif"), []byte(doc), 0o644)
+		}
+		if err != nil {
+			logger.Warn("could not write the SARIF report", "error", err)
+		}
+	}
+	feedback := report.RenderAgent(result, cfg.Report)
+	feedback.RingBell = feedback.RingBell && cfg.Notify.TerminalBell
+	return feedback
 }
 
 // logNotes keeps a trace of skipped checks, which the agent-facing report does not show.

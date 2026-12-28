@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -131,6 +132,12 @@ func (g *EndOfTurnGate) runBaselineTests(
 		tmp = resolved
 	}
 	copyRoot := filepath.Join(tmp, filepath.Base(st.AbsRoot))
+	if len(st.References) > 0 { // .NET projects find each other by relative path
+		copyRoot = filepath.Join(tmp, "repo", filepath.FromSlash(st.RelRoot))
+		if err := g.copyReferencedProjects(ctx, st, filepath.Join(tmp, "repo")); err != nil {
+			return nil, err
+		}
+	}
 	if err := copyTree(ctx, st.AbsRoot, copyRoot); err != nil {
 		return nil, err
 	}
@@ -187,6 +194,53 @@ func (g *EndOfTurnGate) runBaselineTests(
 		}
 	}
 	return failures, nil
+}
+
+// copyReferencedProjects copies the projects that st needs to the same place under dst, with the
+// settings that MSBuild and NuGet look for in the folders above them.
+func (g *EndOfTurnGate) copyReferencedProjects(ctx context.Context, st project.Stack, dst string) error {
+	root := g.Paths.ProjectRoot()
+	shared := map[string]bool{}
+	for _, rel := range append([]string{st.RelRoot}, st.References...) {
+		if strings.HasPrefix(rel, "..") {
+			return errors.New("it references a project outside the repository")
+		}
+		if rel != st.RelRoot {
+			if err := copyTree(ctx, filepath.Join(root, filepath.FromSlash(rel)), filepath.Join(dst, filepath.FromSlash(rel))); err != nil {
+				return err
+			}
+		}
+		for dir := rel; dir != "" && dir != "."; {
+			dir = path.Dir(dir)
+			shared[dir] = true
+		}
+	}
+	for dir := range shared {
+		from := filepath.Join(root, filepath.FromSlash(dir))
+		entries, err := os.ReadDir(from)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := strings.ToLower(e.Name())
+			if !e.Type().IsRegular() || !(name == "global.json" || name == "nuget.config" ||
+				strings.HasSuffix(name, ".props") || strings.HasSuffix(name, ".targets")) {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(from, e.Name()))
+			if err != nil {
+				return err
+			}
+			to := filepath.Join(dst, filepath.FromSlash(dir), e.Name())
+			if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(to, data, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (g *EndOfTurnGate) testOptions() lang.TestOptions {
