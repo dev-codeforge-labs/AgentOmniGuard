@@ -2,6 +2,7 @@ package golang
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -342,7 +343,7 @@ func TestParseGoCompilerTestJSONAndLinter(t *testing.T) {
 {"Action":"fail","Package":"example.com/app/calc","Test":"TestAdd","Elapsed":0.01}
 {"Action":"fail","Package":"example.com/app/calc","Elapsed":0.02}
 `
-	tf := ParseGoTestJSON(testJSON, "")
+	tf := ParseGoTestJSON(testJSON, "", "")
 	if len(tf) != 1 || tf[0].RuleID != "AOG-TEST-001" || tf[0].Line != 11 {
 		t.Fatalf("unexpected go test -json parse: %+v", tf)
 	}
@@ -380,5 +381,23 @@ func TestGoBuildRunnerRealTempModule(t *testing.T) {
 	}
 	if len(tests.Findings) != 1 || tests.Findings[0].RuleID != "AOG-TEST-001" {
 		t.Fatalf("expected 1 failing Go test finding, got %+v", tests.Findings)
+	}
+}
+
+func TestGoTestFailuresAreLocatedInTheirPackage(t *testing.T) {
+	const out = `{"Action":"output","Package":"example.com/x/calc","Test":"TestAdd","Output":"    calc_test.go:7: got -1\\n"}
+{"Action":"fail","Package":"example.com/x/calc","Test":"TestAdd"}
+{"Action":"fail","Package":"example.com/x/calc"}
+{"Action":"fail","Package":"example.com/x/broken"}
+{"Action":"output","Package":"example.com/x","Test":"TestRoot","Output":"    x_test.go:3: no\\n"}
+{"Action":"fail","Package":"example.com/x","Test":"TestRoot"}
+`
+	got := map[string]int{}
+	for _, f := range ParseGoTestJSON(out, "example.com/x", "svc") {
+		got[f.File] = f.Line
+	}
+	want := map[string]int{"svc/calc/calc_test.go": 7, "svc/x_test.go": 3, "svc/broken": 0}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

@@ -2,6 +2,7 @@ package lang_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,8 +18,10 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang/python"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang/rust"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang/typescript"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // recorder keeps the commands it gets, without the path of the tool.
@@ -103,7 +106,7 @@ func TestBuildSettingsReachTheCommands(t *testing.T) {
 		{"gradle", func(r proc.Runner) lang.BuildRunner { return java.NewBuildRunner(r) },
 			project.Stack{Kind: project.StackJava, BuildTool: project.ToolGradle}, "compileTestJava -Pci", "test -Pci"},
 		{"go", func(r proc.Runner) lang.BuildRunner { return golang.NewBuildRunner(r) },
-			project.Stack{Kind: project.StackGo}, "go vet -tags it ./...", "-count=1 -tags it -short ./..."},
+			project.Stack{Kind: project.StackGo}, "go vet -tags it ./...", "-count=1 -vet=off -tags it -short ./..."},
 		{"cargo", func(r proc.Runner) lang.BuildRunner { return rust.NewBuildRunner(r) },
 			project.Stack{Kind: project.StackRust}, "--message-format=json --features x", "--workspace --features x -- --color=never --nocapture"},
 		{"dotnet", func(r proc.Runner) lang.BuildRunner { return csharp.NewBuildRunner(r) },
@@ -193,4 +196,41 @@ func TestMavenModuleWhoseSiblingIsNotInstalled(t *testing.T) {
 		return proc.Result{}
 	}}
 	buildAndTest(t, java.NewBuildRunner(rec), config.Default(), stack, []string{"api/src/main/java/B.java"}, "all")
+}
+
+func TestFindingsAreLocatedFromTheFolderThatTheToolUsed(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{"api/api/main.py", "api/tests/test_a.py", "crates/other/src/lib.rs"} {
+		p := filepath.Join(root, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ stack, printed, want string }{
+		{"api", "api/main.py", "api/api/main.py"},                            // relative to the stack
+		{"api", "api/tests/test_a.py", "api/tests/test_a.py"},                // relative to the repository
+		{"crates/app", "crates/other/src/lib.rs", "crates/other/src/lib.rs"}, // another crate
+		{"api", "gone.py", "api/gone.py"},
+	} {
+		st := project.Stack{RelRoot: c.stack, AbsRoot: filepath.Join(root, filepath.FromSlash(c.stack))}
+		got := lang.RelocateToWorkspace([]model.Finding{{File: relpath.Join(c.stack, c.printed)}}, st)
+		if got[0].File != c.want {
+			t.Errorf("%s printed in %s: got %s, want %s", c.printed, c.stack, got[0].File, c.want)
+		}
+	}
+}
+
+func TestLinterThatGivesNoResultIsReported(t *testing.T) {
+	for want, got := range map[string]string{
+		"":                             lang.RunProblem("ruff", proc.Result{ExitCode: 1}, nil), // it has findings
+		"ruff timed out.":              lang.RunProblem("ruff", proc.Result{TimedOut: true}, nil),
+		"ruff failed to start: denied": lang.RunProblem("ruff", proc.Result{}, errors.New("denied")),
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
 }

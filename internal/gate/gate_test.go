@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/safe"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
 
@@ -299,8 +301,8 @@ func TestFastGateBudgetExhaustionNeverBlocks(t *testing.T) {
 	if res.Verdict == model.VerdictBlock {
 		t.Fatalf("budget exhaustion must never BLOCK, got %+v", res)
 	}
-	if len(res.Notes) == 0 || !strings.Contains(res.Notes[0], "budget") {
-		t.Errorf("expected budget exhaustion note, got %v", res.Notes)
+	if len(res.Unverified) == 0 || !strings.Contains(res.Unverified[0], "budget") {
+		t.Errorf("expected budget exhaustion note, got %v", res.Unverified)
 	}
 }
 
@@ -419,5 +421,118 @@ func TestOnlyChangesToOwnHooksAreTampering(t *testing.T) {
 		if got := guard.TamperFindings("s"); (len(got) > 0) != c.tampered {
 			t.Errorf("%s: findings = %+v, want tampered = %v", c.name, got, c.tampered)
 		}
+	}
+}
+
+// partlyStuckAnalyzer finds something in the change and then never ends its other check.
+type partlyStuckAnalyzer struct{ stuckAnalyzer }
+
+func (partlyStuckAnalyzer) AnalyzeDiff(context.Context, lang.FileContext) ([]model.Finding, error) {
+	return []model.Finding{{RuleID: "AOG-TST-001", Severity: model.SeverityBlocker, File: "a.go", Line: 1, Message: "test removed"}}, nil
+}
+
+func TestStuckCheckLosesOnlyItsOwnResult(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	abs := filepath.Join(root, "a.go")
+	if err := os.WriteFile(abs, []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	reg := lang.NewRegistry()
+	stuck := partlyStuckAnalyzer{stuckAnalyzer{release: make(chan struct{})}}
+	defer close(stuck.release)
+	reg.RegisterAnalyzer(stuck)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	findings, _, unverified := RunFastPipeline(ctx, paths, &cfg, project.Repository{}, reg, []FileUnderCheck{{AbsPath: abs, RelPath: "a.go"}})
+	if len(findings) != 1 || findings[0].RuleID != "AOG-TST-001" {
+		t.Errorf("the check that finished must count, got %+v", findings)
+	}
+	if len(unverified) != 1 || !strings.Contains(unverified[0], "a.go") {
+		t.Errorf("the other one must be named, got %q", unverified)
+	}
+}
+
+func TestBoundedStopsWaitingForAStepThatHangs(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := bounded(ctx, 0, func() (int, error) { <-release; return 1, nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("hang: got %v", err)
+	}
+	// A step that stops its programs after the deadline still delivers what it knows.
+	if v, err := bounded(ctx, 5*time.Second, func() (int, error) { time.Sleep(50 * time.Millisecond); return 7, nil }); v != 7 || err != nil {
+		t.Errorf("late result: got %d, %v", v, err)
+	}
+	if _, err := bounded(context.Background(), 0, func() (int, error) { panic("boom") }); !errors.Is(err, safe.ErrPanic) {
+		t.Errorf("panic: got %v", err)
+	}
+}
+
+type brokenDeepAnalyzer struct{}
+
+func (brokenDeepAnalyzer) Name() string { return "broken-deep" }
+func (brokenDeepAnalyzer) Analyze(context.Context, lang.DeepRequest) ([]model.Finding, []string, error) {
+	panic("boom")
+}
+
+func TestPanicInADeepAnalyzerKeepsTheOtherFindings(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	abs := filepath.Join(root, "b.sql")
+	if err := os.WriteFile(abs, []byte("-- AKIAIOSFODNN7EXAMPLE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	reg := lang.NewRegistry()
+	reg.RegisterDeepAnalyzer(brokenDeepAnalyzer{})
+	tracker := change.NewTracker(paths, nil)
+	event := model.HookEvent{Agent: model.AgentClaude, Gate: model.GateEndOfTurn, SessionID: "s", Cwd: root,
+		Changes: []model.FileChange{model.NewRewrite(abs, model.ChangeAdd)}}
+	if _, err := tracker.RecordAfterEdit(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	res := (&EndOfTurnGate{Paths: paths, Config: &cfg, Tracker: tracker, Registry: reg, ConfigGuard: NewConfigGuard(paths, t.TempDir())}).
+		Run(context.Background(), event)
+	if res.Verdict != model.VerdictBlock || len(res.Unverified) != 1 || !strings.Contains(res.Unverified[0], "broken-deep") {
+		t.Errorf("got %s with unverified %q", res.Verdict, res.Unverified)
+	}
+}
+
+func TestCompilerOverrulesSyntaxErrors(t *testing.T) {
+	syn := func(file string) model.Finding {
+		return model.Finding{RuleID: "AOG-SYN-001", Severity: model.SeverityBlocker, File: file, Line: 3}
+	}
+	stacks := []project.Stack{{Kind: project.StackPython, RelRoot: "api"}, {Kind: project.StackJava, RelRoot: "."}}
+	other := model.Finding{RuleID: "AOG-SEC-008", File: "api/a.py"}
+	kept, unverified := dropRefutedSyntaxErrors([]model.Finding{syn("api/a.py"), syn("tools/b.py"), syn("api/c.js"), other}, stacks, []bool{true, true})
+	if len(kept) != 3 || kept[0].File != "tools/b.py" || kept[1].File != "api/c.js" || kept[2].RuleID != "AOG-SEC-008" {
+		t.Errorf("only the file that its own compiler accepted may be dropped, kept %+v", kept)
+	}
+	if len(unverified) != 1 || !strings.Contains(unverified[0], "api/a.py") {
+		t.Errorf("it must be named as not fully checked, got %q", unverified)
+	}
+	if kept, _ := dropRefutedSyntaxErrors([]model.Finding{syn("api/a.py")}, stacks, []bool{false, true}); len(kept) != 1 {
+		t.Error("without the word of the compiler the error stays")
+	}
+}
+
+func TestSyntaxErrorsThatACompilerWillJudgeAreAdviceAfterAnEdit(t *testing.T) {
+	var all []model.Finding
+	for _, file := range []string{"a.py", "a.ts", "A.java", "a.go", "a.js"} {
+		all = append(all, model.Finding{RuleID: "AOG-SYN-001", Severity: model.SeverityBlocker, File: file})
+	}
+	cfg := config.Default()
+	sure, unsure := splitUnsureSyntaxErrors(all, &cfg)
+	if len(unsure) != 3 || len(sure) != 2 || sure[0].File != "a.go" || sure[1].File != "a.js" {
+		t.Errorf("sure %+v\nunsure %+v", sure, unsure)
+	}
+	cfg.FastGate.CompileErrors = "block"
+	if sure, unsure = splitUnsureSyntaxErrors(all, &cfg); len(sure) != 5 || len(unsure) != 0 {
+		t.Errorf("compileErrors: block must keep them all, got %+v", unsure)
 	}
 }

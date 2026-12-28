@@ -14,6 +14,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/state"
 )
 
@@ -316,7 +317,7 @@ func (t *Tracker) acquireBaseline(ctx context.Context, sessionID, rel, currentTe
 
 // ReadBaseline reads the materialized baseline for relPath in sessionID.
 func (t *Tracker) ReadBaseline(sessionID, relPath string) (Baseline, bool) {
-	rel := slashPath(relPath)
+	rel := relpath.Slash(relPath)
 	ledger := t.LoadLedger(sessionID)
 	entry, ok := ledger.Files[rel]
 	if !ok {
@@ -387,11 +388,7 @@ func (t *Tracker) projectRel(absPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	rel, err := filepath.Rel(t.Paths.ProjectRoot(), cleanAbs)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", false
-	}
-	return slashPath(rel), true
+	return relpath.Within(t.Paths.ProjectRoot(), cleanAbs)
 }
 
 func (t *Tracker) now() time.Time {
@@ -491,7 +488,7 @@ func loadOrComputeBaselineFingerprints(
 func baselineCacheKey(analyzerID string, cfg *config.Config, relPath, baselineText string) string {
 	cfgBytes, _ := json.Marshal(cfg)
 	h := sha256.New()
-	fmt.Fprintf(h, "v%d|%s|%s|%s|", FingerprintVersion, analyzerID, slashPath(relPath), contentHash(baselineText))
+	fmt.Fprintf(h, "v%d|%s|%s|%s|", FingerprintVersion, analyzerID, relpath.Slash(relPath), contentHash(baselineText))
 	h.Write(cfgBytes)
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
@@ -502,7 +499,7 @@ func contentHash(text string) string {
 }
 
 func shortPathHash(relPath string) string {
-	sum := sha256.Sum256([]byte(slashPath(relPath)))
+	sum := sha256.Sum256([]byte(relpath.Slash(relPath)))
 	return hex.EncodeToString(sum[:])[:16]
 }
 

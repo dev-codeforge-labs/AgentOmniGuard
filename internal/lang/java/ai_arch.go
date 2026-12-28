@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/syntax"
 )
@@ -13,7 +14,6 @@ import (
 var (
 	reTodoImplement = regexp.MustCompile(`(?i)\btodo:?\s*(implement|add|complete|finish|write)\b`)
 	reStubComment   = regexp.MustCompile(`(?i)\b(todo|fixme|placeholder|stub|not\s+implemented)\b`)
-	rePlaceholderLit = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
 )
 
 func (jf *javaFile) checkAIDebris() []model.Finding {
@@ -175,7 +175,7 @@ func (jf *javaFile) ai005PlaceholderLiteral() []model.Finding {
 	var out []model.Finding
 	for _, lit := range jf.descendantsOfType(jf.tree.Root(), "string_literal") {
 		val := strings.TrimSpace(unquoteJavaString(jf.text(lit)))
-		if rePlaceholderLit.MatchString(val) || strings.Contains(strings.ToLower(val), "example.com") {
+		if lang.IsPlaceholderLiteral(val) {
 			out = append(out, jf.makeFinding("AOG-AI-005", "Placeholder literal",
 				model.CategoryAIDebris, model.SeverityMajor, lit,
 				fmt.Sprintf("Placeholder literal %q left in production code.", val),

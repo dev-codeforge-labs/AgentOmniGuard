@@ -20,6 +20,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for C#/.NET using `dotnet build` and `dotnet test --logger trx`.
@@ -46,26 +47,13 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 
 func (*BuildRunner) ID() project.StackKind { return project.StackCSharp }
 
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
-	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
-
 // Compile runs `dotnet build --no-restore --nologo -v q` with automatic restore retry when needed.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []string) (lang.BuildOutcome, error) {
-	tool, ok := project.LocateTool("dotnet", b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateTool("dotnet", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"dotnet CLI not found on PATH; C# build skipped."},
+			CompileOK:  true,
+			Unverified: []string{"dotnet CLI not found on PATH; C# build skipped."},
 		}, nil
 	}
 
@@ -81,16 +69,16 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 
 	res, err := runBuild(true)
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("dotnet build failed to start: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("dotnet build failed to start: %v", err)}}, nil
 	}
 	if res.ExitCode != 0 && needsDotnetRestore(res.Output) {
 		res, err = runBuild(false)
 		if err != nil {
-			return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("dotnet build restore retry failed: %v", err)}}, nil
+			return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("dotnet build restore retry failed: %v", err)}}, nil
 		}
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"dotnet build timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"dotnet build timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.BuildOutcome{CompileOK: true}, nil
@@ -98,7 +86,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 
 	findings := ParseMSBuildOutput(res.Output, stack.AbsRoot, stack.RelRoot)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "project.csproj")
+		file := relpath.Join(stack.RelRoot, "project.csproj")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "dotnet build failed",
@@ -120,9 +108,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "none") {
 		return lang.TestOutcome{}, nil
 	}
-	tool, ok := project.LocateTool("dotnet", b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateTool("dotnet", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
-		return lang.TestOutcome{Notes: []string{"dotnet CLI not found; C# tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"dotnet CLI not found; C# tests skipped."}}, nil
 	}
 
 	maxClasses := opts.MaxClasses
@@ -133,7 +121,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		names := selectAffectedCSharpTests(changedFiles, maxClasses)
 		if len(names) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected C# test classes matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected C# test classes matched the edited files."}}, nil
 		}
 		var parts []string
 		for _, n := range names {
@@ -144,7 +132,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	tmpDir, err := os.MkdirTemp("", "aog-trx-*")
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("could not create TRX temp dir: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("could not create TRX temp dir: %v", err)}}, nil
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
@@ -157,10 +145,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("dotnet test failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("dotnet test failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"dotnet test timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"dotnet test timed out."}}, nil
 	}
 
 	var findings []model.Finding
@@ -173,7 +161,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		}
 	}
 	if res.ExitCode != 0 && len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "tests.csproj")
+		file := relpath.Join(stack.RelRoot, "tests.csproj")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-TEST-001",
 			Title:       "dotnet test failed",
@@ -243,7 +231,7 @@ func ParseMSBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Findi
 			pkg := strings.TrimRight(m[1], ".,;")
 			if !seenNuGet[pkg] {
 				seenNuGet[pkg] = true
-				file := relOrDefault(stackRelRoot, "project.csproj")
+				file := relpath.Join(stackRelRoot, "project.csproj")
 				out = append(out, model.Finding{
 					RuleID:      deps.RuleDepUnresolved,
 					Title:       "Dependency artifact does not exist",
@@ -264,7 +252,7 @@ func ParseMSBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Findi
 			col, _ := strconv.Atoi(m[3])
 			code := m[4]
 			msg := fmt.Sprintf("%s: %s", code, strings.TrimSpace(m[5]))
-			rel := normalizeCSPath(m[1], stackAbsRoot, stackRelRoot)
+			rel := relpath.FromTool(m[1], stackAbsRoot, stackRelRoot)
 			out = append(out, model.Finding{
 				RuleID:      "AOG-COMP-001",
 				Title:       "C# compilation error",
@@ -318,11 +306,11 @@ func ParseTRX(data []byte, stackAbsRoot, stackRelRoot string) []model.Finding {
 		}
 		msg := strings.TrimSpace(r.Output.ErrorInfo.Message)
 		stack := strings.TrimSpace(r.Output.ErrorInfo.StackTrace)
-		file := relOrDefault(stackRelRoot, r.TestName)
+		file := relpath.Join(stackRelRoot, r.TestName)
 		lineNo := 0
 		inProject := project.Stack{RelRoot: stackRelRoot}
 		for i, m := range reCSStackFileLine.FindAllStringSubmatch(stack, -1) {
-			frame := normalizeCSPath(m[1], stackAbsRoot, stackRelRoot)
+			frame := relpath.FromTool(m[1], stackAbsRoot, stackRelRoot)
 			own := !filepath.IsAbs(frame) && inProject.ContainsFile(frame)
 			if i == 0 || own {
 				file = frame
@@ -344,19 +332,11 @@ func ParseTRX(data []byte, stackAbsRoot, stackRelRoot string) []model.Finding {
 			Line:        lineNo,
 			Message:     fullMsg,
 			Remediation: "Fix the failing .NET unit test or production regression.",
-			Detail:      map[string]string{"test": r.TestName, "stack": trimLines(stack, 15)},
+			Detail:      map[string]string{"test": r.TestName, "stack": lang.TrimLines(stack, 15)},
 			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, r.TestName),
 		})
 	}
 	return out
-}
-
-func trimLines(s string, max int) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	if len(lines) > max {
-		lines = lines[:max]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func summarizeDotnetFailure(out string) string {
@@ -366,25 +346,4 @@ func summarizeDotnetFailure(out string) string {
 		}
 	}
 	return "dotnet command failed."
-}
-
-// normalizeCSPath returns the path of a tool from the root of the repository, or as it is when the
-// file is somewhere else.
-func normalizeCSPath(raw, stackAbsRoot, stackRelRoot string) string {
-	p := strings.TrimSpace(raw)
-	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil {
-			if rel = filepath.Join(filepath.FromSlash(stackRelRoot), rel); !strings.HasPrefix(rel, "..") {
-				return filepath.ToSlash(rel)
-			}
-		}
-	}
-	return filepath.ToSlash(p)
-}
-
-func relOrDefault(relRoot, file string) string {
-	if relRoot == "" || relRoot == "." {
-		return filepath.ToSlash(file)
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, file))
 }

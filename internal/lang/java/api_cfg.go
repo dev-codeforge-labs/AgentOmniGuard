@@ -117,7 +117,8 @@ func (a *APIAndConfigDeepAnalyzer) Analyze(_ context.Context, req lang.DeepReque
 
 // --- AOG-API-001: Public API signature changed or removed ---
 
-func checkAPI001PublicSignature(bf, cf *javaFile, cfg interface{ /* *config.Config */ }) []model.Finding {
+func checkAPI001PublicSignature(bf, cf *javaFile, cfg interface { /* *config.Config */
+}) []model.Finding {
 	// Respect api.publicPackages if configured; otherwise check public classes/interfaces in changed files.
 	if cf.cfg != nil && len(cf.cfg.API.PublicPackages) > 0 {
 		pkgPath := strings.ReplaceAll(bf.pkg, ".", "/")

@@ -234,3 +234,16 @@ func TestMergeKeepsDifferentProblemsOfOneEngine(t *testing.T) {
 		}
 	}
 }
+
+func TestUnverifiedChecksAreToldToTheUserWithAnyVerdict(t *testing.T) {
+	items := []string{"dotnet CLI not found on PATH; C# build skipped.", "dotnet CLI not found on PATH; C# build skipped.", "a", "b", "c", "d"}
+	for _, verdict := range []model.Verdict{model.VerdictPass, model.VerdictAdvise, model.VerdictBlock} {
+		fb := RenderAgent(model.GateResult{Gate: model.GateEndOfTurn, Verdict: verdict, Unverified: items}, config.Default().Report)
+		if len(fb.UserNotices) != 1 || strings.Count(fb.UserNotices[0], "dotnet") != 1 || !strings.Contains(fb.UserNotices[0], "and 1 more") {
+			t.Errorf("%s: got %q", verdict, fb.UserNotices)
+		}
+	}
+	if fb := RenderAgent(model.GateResult{Gate: model.GateEndOfTurn, Verdict: model.VerdictPass}, config.Default().Report); len(fb.UserNotices) != 0 {
+		t.Errorf("a full PASS must stay silent, got %q", fb.UserNotices)
+	}
+}

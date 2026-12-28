@@ -29,12 +29,12 @@ var (
 		"comment": true, "preconditions": true, "precondition": true,
 		"validchecksum": true, "rollback": true,
 	}
-	reWhitespace      = regexp.MustCompile(`\s+`)
-	reSQLHeader       = regexp.MustCompile(`(?i)^\s*--\s*liquibase\s+formatted\s+sql\b`)
-	reSQLChangeSet    = regexp.MustCompile(`(?i)^\s*--\s*changeset\s+([^:\s]+):(\S+)(.*)$`)
-	reSQLIgnored      = regexp.MustCompile(`(?i)^\s*--\s*(?:rollback|comment|precondition|labels|context|ignoreLines)\b`)
-	reSQLValidCheck   = regexp.MustCompile(`(?i)^\s*--\s*validCheckSum\b`)
-	reSQLRunOnChange  = regexp.MustCompile(`(?i)\brunOnChange\s*:\s*true\b`)
+	reWhitespace     = regexp.MustCompile(`\s+`)
+	reSQLHeader      = regexp.MustCompile(`(?i)^\s*--\s*liquibase\s+formatted\s+sql\b`)
+	reSQLChangeSet   = regexp.MustCompile(`(?i)^\s*--\s*changeset\s+([^:\s]+):(\S+)(.*)$`)
+	reSQLIgnored     = regexp.MustCompile(`(?i)^\s*--\s*(?:rollback|comment|precondition|labels|context|ignoreLines)\b`)
+	reSQLValidCheck  = regexp.MustCompile(`(?i)^\s*--\s*validCheckSum\b`)
+	reSQLRunOnChange = regexp.MustCompile(`(?i)\brunOnChange\s*:\s*true\b`)
 )
 
 // ParseLiquibase parses a Liquibase changelog (XML, YAML, JSON, or formatted SQL)

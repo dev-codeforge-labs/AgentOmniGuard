@@ -3,11 +3,11 @@ package change
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // FingerprintVersion is embedded into every persisted cache key; bump when
@@ -78,21 +78,7 @@ func NormalizeMessage(message string) string {
 
 // ComputeFingerprint returns the stable 16-hex SHA-256 fingerprint for a finding.
 func ComputeFingerprint(ruleID, relPath, message string) model.Fingerprint {
-	raw := ruleID + "|" + slashPath(relPath) + "|" + NormalizeMessage(message)
+	raw := ruleID + "|" + relpath.Slash(relPath) + "|" + NormalizeMessage(message)
 	sum := sha256.Sum256([]byte(raw))
 	return model.Fingerprint(hex.EncodeToString(sum[:])[:16])
-}
-
-// ComputeTestFingerprint returns the stable 16-hex fingerprint for a test failure.
-func ComputeTestFingerprint(testFQN, exceptionType, message string) model.Fingerprint {
-	raw := "TEST|" + testFQN + "|" + exceptionType + "|" + NormalizeMessage(message)
-	sum := sha256.Sum256([]byte(raw))
-	return model.Fingerprint(hex.EncodeToString(sum[:])[:16])
-}
-
-func slashPath(p string) string {
-	if p == "" {
-		return ""
-	}
-	return strings.ReplaceAll(filepath.ToSlash(p), `\`, "/")
 }

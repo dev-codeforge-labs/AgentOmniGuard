@@ -48,7 +48,7 @@ type GateResult struct {
 	Verdict         Verdict       `json:"verdict"`
 	Blocking        []Finding     `json:"blocking"`
 	Advisory        []Finding     `json:"advisory"`
-	Notes           []string      `json:"notes,omitempty"`
+	Unverified      []string      `json:"unverified,omitempty"` // what could not be checked and why
 	Escalation      *Escalation   `json:"escalation,omitempty"`
 	Solution        string        `json:"solution,omitempty"`
 	FullReportPath  string        `json:"fullReportPath,omitempty"`

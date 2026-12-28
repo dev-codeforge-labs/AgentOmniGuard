@@ -148,22 +148,6 @@ func Run(args []string, ioStreams IO) int {
 	}
 }
 
-func runStub(name, desc string, args []string, ioStreams IO, phase int) int {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(ioStreams.Stderr)
-	fs.Usage = func() {
-		fmt.Fprintf(ioStreams.Stdout, "Usage: agentomniguard %s [options]\n\n%s\n", name, desc)
-	}
-	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return ExitOK
-		}
-		return ExitUsage
-	}
-	fmt.Fprintf(ioStreams.Stderr, "Command %q is scheduled for Phase %d.\n", name, phase)
-	return ExitOK
-}
-
 func printRootUsage(w io.Writer) {
 	fmt.Fprintf(w, `AgentOmniGuard %s - polyglot quality gate for AI coding agents
 

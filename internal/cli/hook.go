@@ -251,7 +251,7 @@ func invalidConfigNotice(err error, src config.Sources, explicit string) string 
 
 // finishGate leaves the traces of a gate run and turns its result into the answer for the agent.
 func finishGate(paths state.Paths, cfg *config.Config, logger *slog.Logger, result model.GateResult) model.AgentFeedback {
-	logNotes(logger, result)
+	logUnverified(logger, result)
 	if cfg.Report.SARIF {
 		doc, err := report.RenderSARIF(append(append([]model.Finding{}, result.Blocking...), result.Advisory...), Version)
 		if err == nil {
@@ -266,10 +266,10 @@ func finishGate(paths state.Paths, cfg *config.Config, logger *slog.Logger, resu
 	return feedback
 }
 
-// logNotes keeps a trace of skipped checks, which the agent-facing report does not show.
-func logNotes(logger *slog.Logger, result model.GateResult) {
-	for _, note := range result.Notes {
-		logger.Warn("gate note", "gate", result.Gate, "note", note)
+// logUnverified keeps the whole list of skipped checks, which the notice for the user shortens.
+func logUnverified(logger *slog.Logger, result model.GateResult) {
+	for _, reason := range result.Unverified {
+		logger.Warn("not verified", "gate", result.Gate, "reason", reason)
 	}
 }
 

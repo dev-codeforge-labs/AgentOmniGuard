@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/xml"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
@@ -29,62 +27,33 @@ func NewDependencyDeepAnalyzer() *DependencyDeepAnalyzer {
 func (*DependencyDeepAnalyzer) Name() string { return "java-dependencies" }
 
 func (a *DependencyDeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
+	return findings, unverified, nil
+}
 
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	switch strings.ToLower(filepath.Base(rel)) {
+	case "pom.xml":
+		return ParsePomDependencies(data), true
+	case "build.gradle", "build.gradle.kts":
+		return ParseGradleDependencies(data), true
 	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		base := strings.ToLower(filepath.Base(rel))
-		isPom := base == "pom.xml"
-		isGradle := base == "build.gradle" || base == "build.gradle.kts"
-		if !isPom && !isGradle {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseText := req.Baselines[rel]
-
-		var baseDeps, curDeps []deps.Dependency
-		if isPom {
-			baseDeps = ParsePomDependencies([]byte(baseText))
-			curDeps = ParsePomDependencies(curBytes)
-		} else {
-			baseDeps = ParseGradleDependencies([]byte(baseText))
-			curDeps = ParseGradleDependencies(curBytes)
-		}
-
-		diffFindings, changed := deps.CheckDiff(rel, baseDeps, curDeps)
-		findings = append(findings, diffFindings...)
-
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvFindings, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvFindings...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-	return findings, notes, nil
+	return nil, false
 }
 
 // --- pom.xml parser (resolves ${property} references) ---
 
 type pomProject struct {
-	Properties pomProps       `xml:"properties"`
-	Deps       []pomDep       `xml:"dependencies>dependency"`
-	Managed    []pomDep       `xml:"dependencyManagement>dependencies>dependency"`
+	Properties pomProps `xml:"properties"`
+	Deps       []pomDep `xml:"dependencies>dependency"`
+	Managed    []pomDep `xml:"dependencyManagement>dependencies>dependency"`
 }
 
 type pomProps struct {

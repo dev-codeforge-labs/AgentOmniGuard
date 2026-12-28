@@ -92,8 +92,8 @@ func (jf *javaFile) indexHeaderAndComments() {
 	})
 }
 
-func (jf *javaFile) nodeType(n *gotreesitter.Node) string  { return jf.tree.TypeOf(n) }
-func (jf *javaFile) text(n *gotreesitter.Node) string      { return jf.tree.TextOf(n) }
+func (jf *javaFile) nodeType(n *gotreesitter.Node) string    { return jf.tree.TypeOf(n) }
+func (jf *javaFile) text(n *gotreesitter.Node) string        { return jf.tree.TextOf(n) }
 func (jf *javaFile) linesOf(n *gotreesitter.Node) (int, int) { return jf.tree.LinesOf(n) }
 
 func (jf *javaFile) lineText(line int) string {
@@ -301,19 +301,6 @@ func (jf *javaFile) hasAnnotation(decl *gotreesitter.Node, names ...string) bool
 	return false
 }
 
-func (jf *javaFile) modifiersText(decl *gotreesitter.Node) string {
-	if decl == nil {
-		return ""
-	}
-	for i := 0; i < decl.ChildCount(); i++ {
-		c := decl.Child(i)
-		if jf.nodeType(c) == "modifiers" {
-			return jf.text(c)
-		}
-	}
-	return ""
-}
-
 func (jf *javaFile) hasModifier(decl *gotreesitter.Node, mod string) bool {
 	if decl == nil {
 		return false
@@ -444,16 +431,16 @@ func (jf *javaFile) isInsideSynchronized(n *gotreesitter.Node) bool {
 
 // varBinding records a local/parameter/field declaration's type and initializer within a scope.
 type varBinding struct {
-	name       string
-	typeName   string // erased simple type
-	rawType    string
-	initNode   *gotreesitter.Node
-	declNode   *gotreesitter.Node
-	isStatic   bool
-	isFinal    bool
-	isParam    bool
-	isField    bool
-	hasReqAnn  bool
+	name      string
+	typeName  string // erased simple type
+	rawType   string
+	initNode  *gotreesitter.Node
+	declNode  *gotreesitter.Node
+	isStatic  bool
+	isFinal   bool
+	isParam   bool
+	isField   bool
+	hasReqAnn bool
 }
 
 // collectScopeVars collects fields of the enclosing class plus parameters and locals of methodDecl.

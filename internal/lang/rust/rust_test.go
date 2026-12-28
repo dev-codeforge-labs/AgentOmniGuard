@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
@@ -410,6 +411,19 @@ func TestCargoRangesAreKept(t *testing.T) {
 	for _, d := range got {
 		if w := want[d.Name]; d.Version != w[0] || d.Range != w[1] {
 			t.Errorf("%s: version %q, range %q, want %v", d.Name, d.Version, d.Range, w)
+		}
+	}
+}
+
+func TestOnlyTheAssignedLiteralIsASecret(t *testing.T) {
+	const value = `"9f8e7d6c5b4a3f2e"`
+	for expr, secret := range map[string]bool{
+		value: true, "String::from(" + value + ")": true, value + ".to_string()": true, "SecretString::new(" + value + ".into())": true,
+		"env::var(" + value + ").unwrap()": false, "config.get(" + value + ")": false, "map[" + value + "]": false, "load!(" + value + ")": false,
+	} {
+		f := analyzeRs(t, "src/a.rs", "fn f() {\n    let api_key = "+expr+";\n}\n")
+		if got := slices.ContainsFunc(f, func(f model.Finding) bool { return f.RuleID == "AOG-SEC-008" }); got != secret {
+			t.Errorf("api_key = %s: reported %v, want %v", expr, got, secret)
 		}
 	}
 }

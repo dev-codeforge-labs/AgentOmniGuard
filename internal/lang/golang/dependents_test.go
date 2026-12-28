@@ -43,7 +43,7 @@ func TestDependentsAreCompiledAndTested(t *testing.T) {
 		"y/y.go": "package y\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/m/a\"\n)\n\nfunc Y() { fmt.Printf(\"%s\\n\", a.F().N) }\n",
 	})
 	br := NewBuildRunner(proc.NewRunner())
-	tool, ok := project.LocateTool("go", br.effectiveEnv(), filepath.Separator == '\\')
+	tool, ok := project.LocateTool("go", lang.EnvOr(br.env), filepath.Separator == '\\')
 	if !ok {
 		t.Skip("go not available on PATH")
 	}

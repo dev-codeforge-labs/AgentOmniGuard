@@ -36,19 +36,22 @@ func NewPaths(projectRoot string) Paths {
 	}
 }
 
-func (p Paths) ProjectRoot() string               { return p.projectRoot }
-func (p Paths) StateDir() string                  { return p.stateDir }
-func (p Paths) CacheDir() string                  { return filepath.Join(p.stateDir, "cache") }
-func (p Paths) BaselineFindingsCacheDir() string  { return filepath.Join(p.CacheDir(), "baseline-findings") }
-func (p Paths) TmpDir() string                    { return filepath.Join(p.CacheDir(), "tmp") }
-func (p Paths) SessionsDir() string               { return filepath.Join(p.stateDir, "state") }
-func (p Paths) SessionDir(sessionID string) string { return filepath.Join(p.SessionsDir(), SanitizeSessionID(sessionID)) }
-func (p Paths) ReportsDir() string                { return filepath.Join(p.stateDir, "reports") }
-func (p Paths) HandoffDir() string                { return filepath.Join(p.stateDir, "handoff") }
-func (p Paths) LogsDir() string                   { return filepath.Join(p.stateDir, "logs") }
-func (p Paths) LogFile() string                   { return filepath.Join(p.LogsDir(), "agentomniguard.log") }
-func (p Paths) DisabledMarkerFile() string        { return filepath.Join(p.stateDir, "disabled") }
-func (p Paths) GitignoreFile() string             { return filepath.Join(p.stateDir, ".gitignore") }
+func (p Paths) ProjectRoot() string { return p.projectRoot }
+func (p Paths) CacheDir() string    { return filepath.Join(p.stateDir, "cache") }
+func (p Paths) BaselineFindingsCacheDir() string {
+	return filepath.Join(p.CacheDir(), "baseline-findings")
+}
+func (p Paths) TmpDir() string      { return filepath.Join(p.CacheDir(), "tmp") }
+func (p Paths) SessionsDir() string { return filepath.Join(p.stateDir, "state") }
+func (p Paths) SessionDir(sessionID string) string {
+	return filepath.Join(p.SessionsDir(), SanitizeSessionID(sessionID))
+}
+func (p Paths) ReportsDir() string         { return filepath.Join(p.stateDir, "reports") }
+func (p Paths) HandoffDir() string         { return filepath.Join(p.stateDir, "handoff") }
+func (p Paths) LogsDir() string            { return filepath.Join(p.stateDir, "logs") }
+func (p Paths) LogFile() string            { return filepath.Join(p.LogsDir(), "agentomniguard.log") }
+func (p Paths) DisabledMarkerFile() string { return filepath.Join(p.stateDir, "disabled") }
+func (p Paths) GitignoreFile() string      { return filepath.Join(p.stateDir, ".gitignore") }
 
 // EnsureLayout creates every directory in the state layout (idempotent) and
 // writes the self-ignoring .gitignore containing "*".
@@ -81,13 +84,6 @@ func (p Paths) ensureSelfIgnore() error {
 		}
 	}
 	return os.WriteFile(gi, []byte("*\n"), 0o644)
-}
-
-// IsDisabled reports whether AgentOmniGuard must exit 0 immediately without
-// reading or writing anything (either AGENTOMNIGUARD_DISABLED=1 or the
-// .agentomniguard/disabled marker file exists).
-func (p Paths) IsDisabled(env map[string]string) bool {
-	return DisabledByEnv(env) || p.HasDisabledMarker()
 }
 
 // DisabledByEnv reports whether AGENTOMNIGUARD_DISABLED=1 is set. An agent cannot set it for its own hooks.

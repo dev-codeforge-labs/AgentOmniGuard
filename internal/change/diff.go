@@ -26,11 +26,6 @@ func (lr LineRanges) Contains(line int) bool {
 	return false
 }
 
-// Empty reports whether no line ranges are recorded.
-func (lr LineRanges) Empty() bool {
-	return len(lr.Ranges) == 0
-}
-
 // ChangedLineRanges computes the changed/added 1-based line intervals in current
 // compared to baseline. Pure deletions mark the line immediately before and after
 // the deletion gap in current so findings caused by removed code (e.g. a deleted

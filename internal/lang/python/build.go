@@ -18,6 +18,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for Python using `python -m py_compile` and `pytest --junitxml`.
@@ -43,19 +44,6 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 }
 
 func (*BuildRunner) ID() project.StackKind { return project.StackPython }
-
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
-	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
 
 // locatePython prefers a project-local virtualenv (.venv / venv) and falls back to python3 / python on PATH.
 func locatePython(stackAbsRoot string, env map[string]string, isWindows bool) ([]string, bool) {
@@ -84,11 +72,11 @@ func locatePython(stackAbsRoot string, env map[string]string, isWindows bool) ([
 
 // Compile runs `python -m py_compile` on changed Python files to catch syntax/indentation errors.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
-	pyCmd, ok := locatePython(stack.AbsRoot, b.effectiveEnv(), runtime.GOOS == "windows")
+	pyCmd, ok := locatePython(stack.AbsRoot, lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"python interpreter not found on PATH; py_compile skipped."},
+			CompileOK:  true,
+			Unverified: []string{"python interpreter not found on PATH; py_compile skipped."},
 		}, nil
 	}
 
@@ -97,7 +85,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 		if !strings.EqualFold(filepath.Ext(f), ".py") {
 			continue
 		}
-		rel := stripStackRelPrefix(f, stack.RelRoot)
+		rel := relpath.InStack(stack.RelRoot, f)
 		abs := filepath.Join(stack.AbsRoot, filepath.FromSlash(rel))
 		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
 			targets = append(targets, rel)
@@ -114,10 +102,10 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("py_compile failed to start: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("py_compile failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"py_compile timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"py_compile timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.BuildOutcome{CompileOK: true}, nil
@@ -125,7 +113,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 
 	findings := ParsePyCompileOutput(res.Output, stack.AbsRoot, stack.RelRoot)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, targets[0])
+		file := relpath.Join(stack.RelRoot, targets[0])
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "Python syntax or compilation error",
@@ -147,7 +135,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "none") {
 		return lang.TestOutcome{}, nil
 	}
-	env := b.effectiveEnv()
+	env := lang.EnvOr(b.env)
 	isWin := runtime.GOOS == "windows"
 	var baseCmd []string
 	if pyCmd, ok := locatePython(stack.AbsRoot, env, isWin); ok {
@@ -155,7 +143,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	} else if tool, ok := project.LocateTool("pytest", env, isWin); ok {
 		baseCmd = append([]string{}, tool.Command...)
 	} else {
-		return lang.TestOutcome{Notes: []string{"python/pytest not found; Python tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"python/pytest not found; Python tests skipped."}}, nil
 	}
 
 	maxFiles := opts.MaxClasses
@@ -166,13 +154,13 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		selected = SelectAffectedPythonTests(stack, changedFiles, maxFiles)
 		if len(selected) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected Python test files matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected Python test files matched the edited files."}}, nil
 		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "aog-pytest-*")
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("could not create pytest temp dir: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("could not create pytest temp dir: %v", err)}}, nil
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	xmlPath := filepath.Join(tmpDir, "results.xml")
@@ -183,18 +171,18 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("pytest failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("pytest failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"pytest timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"pytest timed out."}}, nil
 	}
 	// Exit code 5 in pytest means "No tests were collected" (not a failure).
 	if res.ExitCode == 5 {
-		return lang.TestOutcome{Notes: []string{"pytest collected no tests for the affected files."}}, nil
+		return lang.TestOutcome{Unverified: []string{"pytest collected no tests for the affected files."}}, nil
 	}
 	// Missing pytest module in python -m pytest
 	if res.ExitCode != 0 && strings.Contains(res.Output, "No module named pytest") {
-		return lang.TestOutcome{Notes: []string{"pytest is not installed in the active Python environment; Python tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"pytest is not installed in the active Python environment; Python tests skipped."}}, nil
 	}
 
 	var findings []model.Finding
@@ -202,9 +190,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		findings = append(findings, ParsePytestJUnitXML(data, stack.RelRoot)...)
 	}
 	if res.ExitCode != 0 && len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "pytest")
+		file := relpath.Join(stack.RelRoot, "pytest")
 		if len(selected) > 0 {
-			file = relOrDefault(stack.RelRoot, selected[0])
+			file = relpath.Join(stack.RelRoot, selected[0])
 		}
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-TEST-001",
@@ -219,7 +207,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, "pytest-failed"),
 		})
 	}
-	return lang.TestOutcome{Findings: findings}, nil
+	return lang.TestOutcome{Findings: lang.RelocateToWorkspace(findings, stack)}, nil
 }
 
 // SelectAffectedPythonTests finds affected pytest files (relative to stack.AbsRoot)
@@ -236,7 +224,7 @@ func SelectAffectedPythonTests(stack project.Stack, changedFiles []string, maxFi
 		if !strings.EqualFold(filepath.Ext(f), ".py") {
 			continue
 		}
-		rel := stripStackRelPrefix(f, stack.RelRoot)
+		rel := relpath.InStack(stack.RelRoot, f)
 		if an.IsTestFile(rel, &stack) && strings.ToLower(filepath.Base(rel)) != "conftest.py" {
 			abs := filepath.Join(stack.AbsRoot, filepath.FromSlash(rel))
 			if info, err := os.Stat(abs); err == nil && !info.IsDir() {
@@ -345,7 +333,7 @@ func ParsePyCompileOutput(output, stackAbsRoot, stackRelRoot string) []model.Fin
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if m := rePyFileLine.FindStringSubmatch(line); m != nil {
-			lastFile = normalizePyPath(m[1], stackAbsRoot, stackRelRoot)
+			lastFile = relpath.FromTool(m[1], stackAbsRoot, stackRelRoot)
 			lastLine, _ = strconv.Atoi(m[2])
 			continue
 		}
@@ -433,10 +421,10 @@ func ParsePytestJUnitXML(data []byte, stackRelRoot string) []model.Finding {
 					file = tc.Name
 				}
 			}
-			file = relOrDefault(stackRelRoot, file)
+			file = relpath.Join(stackRelRoot, file)
 			msg := strings.TrimSpace(prob.Message)
 			if msg == "" {
-				msg = firstNonEmptyLine(prob.Body)
+				msg = lang.FailureMessage(prob.Body)
 			}
 			testID := tc.Name
 			if tc.ClassName != "" {
@@ -453,29 +441,12 @@ func ParsePytestJUnitXML(data []byte, stackRelRoot string) []model.Finding {
 				Line:        lineNo,
 				Message:     fmt.Sprintf("Test %s failed: %s", testID, msg),
 				Remediation: "Fix the failing pytest test or production regression.",
-				Detail:      map[string]string{"test": testID, "stack": trimLines(prob.Body, 15)},
+				Detail:      map[string]string{"test": testID, "stack": lang.TrimLines(prob.Body, 15)},
 				Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, testID),
 			})
 		}
 	}
 	return out
-}
-
-func trimLines(s string, max int) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	if len(lines) > max {
-		lines = lines[:max]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
-}
-
-func firstNonEmptyLine(s string) string {
-	for _, l := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			return t
-		}
-	}
-	return "assertion failed"
 }
 
 func summarizePyFailure(out string) string {
@@ -492,35 +463,4 @@ func summarizePyFailure(out string) string {
 		}
 	}
 	return "Python command failed."
-}
-
-func normalizePyPath(raw, stackAbsRoot, stackRelRoot string) string {
-	p := strings.TrimSpace(raw)
-	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return relOrDefault(stackRelRoot, filepath.ToSlash(rel))
-		}
-	}
-	return relOrDefault(stackRelRoot, filepath.ToSlash(p))
-}
-
-func stripStackRelPrefix(relPath, stackRelRoot string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	if stackRelRoot == "" || stackRelRoot == "." {
-		return p
-	}
-	prefix := filepath.ToSlash(filepath.Clean(stackRelRoot)) + "/"
-	return strings.TrimPrefix(p, prefix)
-}
-
-func relOrDefault(relRoot, file string) string {
-	f := filepath.ToSlash(file)
-	if relRoot == "" || relRoot == "." {
-		return f
-	}
-	prefix := filepath.ToSlash(relRoot) + "/"
-	if strings.HasPrefix(f, prefix) {
-		return f
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, f))
 }

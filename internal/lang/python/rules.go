@@ -8,6 +8,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
@@ -250,12 +251,11 @@ func isPyDynamicString(pf *pyFile, n *gotreesitter.Node) bool {
 // --- Security Rules (AOG-SEC-001, 002, 003, 005, 007, 008, 010) ---
 
 var (
-	rePySQLKeyword   = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
-	rePySQLReceiver  = regexp.MustCompile(`(?i)(^|\.)(cur|cursor|conn|connection|db|session|engine|tx|conn_cursor)$`)
-	rePyPlaceholder  = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
-	rePyHardHost     = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql|mariadb)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
-	rePyTodoImpl     = regexp.MustCompile(`(?i)#\s*todo:?\s*(implement|add|complete|finish|write)\b`)
-	rePyORMReceiver  = regexp.MustCompile(`(?i)(session|db|cursor|cur|conn|repo|repository|\.objects)$`)
+	rePySQLKeyword  = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
+	rePySQLReceiver = regexp.MustCompile(`(?i)(^|\.)(cur|cursor|conn|connection|db|session|engine|tx|conn_cursor)$`)
+	rePyHardHost    = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql|mariadb)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
+	rePyTodoImpl    = regexp.MustCompile(`(?i)#\s*todo:?\s*(implement|add|complete|finish|write)\b`)
+	rePyORMReceiver = regexp.MustCompile(`(?i)(session|db|cursor|cur|conn|repo|repository|\.objects)$`)
 )
 
 func (pf *pyFile) checkSecurity() []model.Finding {
@@ -393,7 +393,7 @@ func (pf *pyFile) checkSecurity() []model.Finding {
 			al := pf.childByField(call, "arguments")
 			for _, id := range pf.descendants(al, "identifier") {
 				name := strings.TrimSpace(pf.txt(id))
-				if secrets.LooksLikeSecretName(name) {
+				if secrets.NamesSecretHolder(name) {
 					out = append(out, pf.makeFinding("AOG-SEC-010", "Sensitive data logged",
 						model.CategorySecurity, model.SeverityMajor, call,
 						fmt.Sprintf("Sensitive identifier '%s' is passed to %s().", name, fnTxt),
@@ -499,31 +499,17 @@ func (pf *pyFile) sec008HardcodedSecrets() []model.Finding {
 		if reported[sl] {
 			continue
 		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
-			reported[sl] = true
-			out = append(out, pf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from environment variables (os.environ) or a secret manager and rotate it if committed."))
-			continue
-		}
-		if assign := pf.ancestor(lit, "assignment"); assign != nil {
-			right := pf.childByField(assign, "right")
-			if right == lit {
-				if left := pf.childByField(assign, "left"); left != nil {
-					varName := strings.TrimSpace(pf.txt(left))
-					if dot := strings.LastIndexByte(varName, '.'); dot >= 0 {
-						varName = varName[dot+1:]
-					}
-					if secrets.IsHardcodedSecret(varName, val) {
-						reported[sl] = true
-						out = append(out, pf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-							model.CategorySecret, sev, lit,
-							fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", varName),
-							"Read credentials from environment variables or a secret manager instead of hard-coding them."))
-					}
-				}
+		var varName string
+		if assign := pf.ancestor(lit, "assignment"); assign != nil && pf.childByField(assign, "right") == lit {
+			if left := pf.childByField(assign, "left"); left != nil {
+				varName = strings.TrimSpace(pf.txt(left))
+				varName = varName[strings.LastIndexByte(varName, '.')+1:]
 			}
+		}
+		if problem := secrets.InCode(varName, val); problem != "" {
+			reported[sl] = true
+			out = append(out, pf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, lit, problem,
+				"Load the secret from an environment variable (os.environ) or a secret manager, and rotate it if it was committed."))
 		}
 	}
 	return out
@@ -807,7 +793,7 @@ func (pf *pyFile) checkPerformanceAndAI() []model.Finding {
 		if val == "" {
 			continue
 		}
-		if rePyPlaceholder.MatchString(val) || strings.Contains(strings.ToLower(val), "example.com") {
+		if lang.IsPlaceholderLiteral(val) {
 			out = append(out, pf.makeFinding("AOG-AI-005", "Placeholder literal",
 				model.CategoryAIDebris, model.SeverityMajor, lit,
 				fmt.Sprintf("Placeholder literal %q left in production code.", val),

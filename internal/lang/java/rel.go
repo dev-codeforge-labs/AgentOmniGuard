@@ -639,7 +639,7 @@ func (jf *javaFile) rel011ControlFlowInFinally() []model.Finding {
 				continue
 			}
 			nt := jf.nodeType(stmt)
-			if (nt == "break_statement" || nt == "continue_statement") {
+			if nt == "break_statement" || nt == "continue_statement" {
 				if lp := jf.enclosingLoop(stmt); lp != nil && lp.StartByte() > fin.StartByte() {
 					continue
 				}

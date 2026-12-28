@@ -17,6 +17,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for Angular workspaces using `ng build` and `ng test`.
@@ -43,47 +44,13 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 
 func (*BuildRunner) ID() project.StackKind { return project.StackAngular }
 
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
-	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
-
-func locateNgBin(stackAbsRoot string, env map[string]string, isWindows bool) ([]string, bool) {
-	binDir := filepath.Join(stackAbsRoot, "node_modules", ".bin")
-	if isWindows {
-		for _, ext := range []string{".cmd", ".exe", ".bat"} {
-			p := filepath.Join(binDir, "ng"+ext)
-			if info, err := os.Stat(p); err == nil && !info.IsDir() {
-				return []string{p}, true
-			}
-		}
-	} else {
-		p := filepath.Join(binDir, "ng")
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return []string{p}, true
-		}
-	}
-	if tool, ok := project.LocateTool("ng", env, isWindows); ok {
-		return tool.Command, true
-	}
-	return nil, false
-}
-
 // Compile runs `ng build --configuration development` and parses TS* / NG* compiler errors.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []string) (lang.BuildOutcome, error) {
-	ngCmd, ok := locateNgBin(stack.AbsRoot, b.effectiveEnv(), runtime.GOOS == "windows")
+	ngCmd, ok := lang.LocateNodeBin(stack.AbsRoot, "ng", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"Angular CLI (ng) not found in node_modules/.bin or PATH; ng build skipped."},
+			CompileOK:  true,
+			Unverified: []string{"Angular CLI (ng) not found in node_modules/.bin or PATH; ng build skipped."},
 		}, nil
 	}
 
@@ -91,10 +58,10 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	args = append(args, "build", "--configuration", "development")
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("ng build failed to start: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("ng build failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"ng build timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"ng build timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.BuildOutcome{CompileOK: true}, nil
@@ -102,7 +69,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 
 	findings := ParseNgBuildOutput(res.Output, stack.AbsRoot, stack.RelRoot)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "angular.json")
+		file := relpath.Join(stack.RelRoot, "angular.json")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "Angular build error",
@@ -124,9 +91,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "none") {
 		return lang.TestOutcome{}, nil
 	}
-	ngCmd, ok := locateNgBin(stack.AbsRoot, b.effectiveEnv(), runtime.GOOS == "windows")
+	ngCmd, ok := lang.LocateNodeBin(stack.AbsRoot, "ng", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
-		return lang.TestOutcome{Notes: []string{"Angular CLI (ng) not found; Angular tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"Angular CLI (ng) not found; Angular tests skipped."}}, nil
 	}
 
 	maxSpecs := opts.MaxClasses
@@ -137,7 +104,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		selected = SelectAffectedAngularTests(stack, changedFiles, maxSpecs)
 		if len(selected) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected Angular *.spec.ts files matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected Angular *.spec.ts files matched the edited files."}}, nil
 		}
 	}
 
@@ -149,10 +116,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("ng test failed to start: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("ng test failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{"ng test timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{"ng test timed out."}}, nil
 	}
 	if res.ExitCode == 0 {
 		return lang.TestOutcome{}, nil
@@ -163,9 +130,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		findings = ParseNgBuildOutput(res.Output, stack.AbsRoot, stack.RelRoot)
 	}
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "angular.json")
+		file := relpath.Join(stack.RelRoot, "angular.json")
 		if len(selected) > 0 {
-			file = relOrDefault(stack.RelRoot, selected[0])
+			file = relpath.Join(stack.RelRoot, selected[0])
 		}
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-TEST-001",
@@ -192,7 +159,7 @@ func SelectAffectedAngularTests(stack project.Stack, changedFiles []string, maxS
 	var stems []string
 
 	for _, f := range changedFiles {
-		rel := stripStackRelPrefix(f, stack.RelRoot)
+		rel := relpath.InStack(stack.RelRoot, f)
 		low := strings.ToLower(rel)
 		if strings.HasSuffix(low, ".spec.ts") {
 			if info, err := os.Stat(filepath.Join(stack.AbsRoot, filepath.FromSlash(rel))); err == nil && !info.IsDir() {
@@ -297,7 +264,7 @@ var (
 func ParseNgBuildOutput(output, stackAbsRoot, stackRelRoot string) []model.Finding {
 	var out []model.Finding
 	add := func(rawPath string, line, col int, msg string) {
-		file := normalizeNgPath(rawPath, stackAbsRoot, stackRelRoot)
+		file := relpath.FromTool(rawPath, stackAbsRoot, stackRelRoot)
 		out = append(out, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "Angular compilation error",
@@ -372,7 +339,7 @@ func ParseNgTestOutput(output, stackRelRoot string) []model.Finding {
 		seen[testName] = true
 
 		detail := ""
-		file := relOrDefault(stackRelRoot, "src/app/app.component.spec.ts")
+		file := relpath.Join(stackRelRoot, "src/app/app.component.spec.ts")
 		lineNo := 0
 		for j := i + 1; j < len(lines) && j <= i+8; j++ {
 			next := strings.TrimSpace(lines[j])
@@ -383,7 +350,7 @@ func ParseNgTestOutput(output, stackRelRoot string) []model.Finding {
 				detail = next
 			}
 			if sm := reSpecLoc.FindStringSubmatch(next); sm != nil {
-				file = relOrDefault(stackRelRoot, sm[1])
+				file = relpath.Join(stackRelRoot, sm[1])
 				lineNo, _ = strconv.Atoi(sm[2])
 			}
 		}
@@ -417,35 +384,4 @@ func summarizeNgFailure(out string) string {
 		}
 	}
 	return "Angular CLI command failed."
-}
-
-func normalizeNgPath(raw, stackAbsRoot, stackRelRoot string) string {
-	p := strings.TrimSpace(raw)
-	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return relOrDefault(stackRelRoot, filepath.ToSlash(rel))
-		}
-	}
-	return relOrDefault(stackRelRoot, filepath.ToSlash(p))
-}
-
-func stripStackRelPrefix(relPath, stackRelRoot string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	if stackRelRoot == "" || stackRelRoot == "." {
-		return p
-	}
-	prefix := filepath.ToSlash(filepath.Clean(stackRelRoot)) + "/"
-	return strings.TrimPrefix(p, prefix)
-}
-
-func relOrDefault(relRoot, file string) string {
-	f := filepath.ToSlash(file)
-	if relRoot == "" || relRoot == "." {
-		return f
-	}
-	prefix := filepath.ToSlash(relRoot) + "/"
-	if strings.HasPrefix(f, prefix) {
-		return f
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, f))
 }

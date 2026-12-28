@@ -20,7 +20,6 @@ func TestPathsEnsureLayoutAndSelfIgnore(t *testing.T) {
 	}
 
 	for _, dir := range []string{
-		paths.StateDir(),
 		paths.CacheDir(),
 		paths.BaselineFindingsCacheDir(),
 		paths.TmpDir(),
@@ -44,17 +43,17 @@ func TestPathsEnsureLayoutAndSelfIgnore(t *testing.T) {
 	}
 }
 
-func TestPathsIsDisabled(t *testing.T) {
+func TestDisabledByEnvOrMarker(t *testing.T) {
 	root := t.TempDir()
 	paths := NewPaths(root)
 
-	if paths.IsDisabled(map[string]string{}) {
+	if DisabledByEnv(map[string]string{}) || paths.HasDisabledMarker() {
 		t.Fatal("expected enabled by default")
 	}
-	if !paths.IsDisabled(map[string]string{DisableEnvVar: "1"}) {
+	if !DisabledByEnv(map[string]string{DisableEnvVar: "1"}) {
 		t.Fatal("expected disabled when env var is 1")
 	}
-	if paths.IsDisabled(map[string]string{DisableEnvVar: "0"}) {
+	if DisabledByEnv(map[string]string{DisableEnvVar: "0"}) {
 		t.Fatal("expected enabled when env var is 0")
 	}
 
@@ -64,7 +63,7 @@ func TestPathsIsDisabled(t *testing.T) {
 	if err := os.WriteFile(paths.DisabledMarkerFile(), nil, 0o644); err != nil {
 		t.Fatalf("write marker: %v", err)
 	}
-	if !paths.IsDisabled(map[string]string{}) {
+	if !paths.HasDisabledMarker() {
 		t.Fatal("expected disabled when marker file exists")
 	}
 }

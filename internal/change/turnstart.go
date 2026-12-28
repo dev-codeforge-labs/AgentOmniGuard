@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 const (
@@ -37,7 +39,7 @@ func (t *Tracker) SnapshotTurnStart(sessionID string, relPaths []string) error {
 	dir := filepath.Join(t.Paths.SessionDir(sessionID), turnStartDir)
 	total := int64(0)
 	for _, rel := range relPaths {
-		rel = slashPath(rel)
+		rel = relpath.Slash(rel)
 		abs := filepath.Join(t.Paths.ProjectRoot(), filepath.FromSlash(rel))
 		info, err := os.Stat(abs)
 		if err != nil || !info.Mode().IsRegular() || info.Size() > maxTurnStartFileBytes {
@@ -64,7 +66,7 @@ func (t *Tracker) SnapshotTurnStart(sessionID string, relPaths []string) error {
 
 // ReadTurnStart returns the content that relPath had at TURN_START, if it was saved.
 func (t *Tracker) ReadTurnStart(sessionID, relPath string) (Baseline, bool) {
-	rel := slashPath(relPath)
+	rel := relpath.Slash(relPath)
 	hash, saved := t.TurnStartHashes(sessionID)[rel]
 	if !saved {
 		return Baseline{}, false

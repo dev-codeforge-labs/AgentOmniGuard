@@ -8,6 +8,7 @@ import (
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/secrets"
@@ -188,14 +189,13 @@ func isJSConstExpr(tf *tsFile, n *gotreesitter.Node) bool {
 // --- Security Rules (AOG-SEC-001, 002, 003, 005, 007, 008, 010 + AOG-TS-004 DOM XSS) ---
 
 var (
-	reJSSQLKeyword   = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
-	reJSSQLCall      = regexp.MustCompile(`(?i)(?:^|\.)(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe)$`)
-	reJSSQLRecv      = regexp.MustCompile(`(?i)(db|pool|conn|connection|client|prisma|knex|sequelize|sql|tx|pg|mysql|sqlite)`)
-	reJSPlaceholder  = regexp.MustCompile(`(?i)^(todo|fixme|changeme|lorem ipsum.*|foo|bar|your-api-key|xxx)$`)
-	reJSHardHost     = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
-	reJSTodoImpl     = regexp.MustCompile(`(?i)(?://|/\*)\s*todo:?\s*(implement|add|complete|finish|write)\b`)
-	reTSIgnore       = regexp.MustCompile(`(?i)@ts-(?:ignore|nocheck)\b(.*)$`)
-	reNotImplErr     = regexp.MustCompile(`(?i)not\s+implemented|unimplemented|todo`)
+	reJSSQLKeyword = regexp.MustCompile(`(?i)\b(select|insert|update|delete|drop|alter|create|merge|with)\b`)
+	reJSSQLCall    = regexp.MustCompile(`(?i)(?:^|\.)(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe)$`)
+	reJSSQLRecv    = regexp.MustCompile(`(?i)(db|pool|conn|connection|client|prisma|knex|sequelize|sql|tx|pg|mysql|sqlite)`)
+	reJSHardHost   = regexp.MustCompile(`(?i)\b(?:https?|ws|wss|redis|amqp|mongodb|postgres|postgresql|mysql)://(?:[^@\s]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b`)
+	reJSTodoImpl   = regexp.MustCompile(`(?i)(?://|/\*)\s*todo:?\s*(implement|add|complete|finish|write)\b`)
+	reTSIgnore     = regexp.MustCompile(`(?i)@ts-(?:ignore|nocheck)\b(.*)$`)
+	reNotImplErr   = regexp.MustCompile(`(?i)not\s+implemented|unimplemented|todo`)
 )
 
 func (tf *tsFile) checkSecurity() []model.Finding {
@@ -300,7 +300,7 @@ func (tf *tsFile) checkSecurity() []model.Finding {
 			for _, a := range args {
 				for _, id := range tf.descendants(a, "identifier") {
 					name := strings.TrimSpace(tf.txt(id))
-					if secrets.LooksLikeSecretName(name) {
+					if secrets.NamesSecretHolder(name) {
 						out = append(out, tf.makeFinding("AOG-SEC-010", "Sensitive data logged",
 							model.CategorySecurity, model.SeverityMajor, call,
 							fmt.Sprintf("Sensitive identifier '%s' is passed to %s().", name, fnTxt),
@@ -404,14 +404,6 @@ func (tf *tsFile) sec008HardcodedSecrets() []model.Finding {
 		if reported[sl] {
 			continue
 		}
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
-			reported[sl] = true
-			out = append(out, tf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from process.env or a secret manager and rotate it if committed."))
-			continue
-		}
 		var varName string
 		if vd := tf.ancestor(lit, "variable_declarator"); vd != nil && tf.childByField(vd, "value") == lit {
 			if nn := tf.childByField(vd, "name"); nn != nil {
@@ -429,12 +421,10 @@ func (tf *tsFile) sec008HardcodedSecrets() []model.Finding {
 				}
 			}
 		}
-		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
+		if problem := secrets.InCode(varName, val); problem != "" {
 			reported[sl] = true
-			out = append(out, tf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", varName),
-				"Read credentials from environment variables or a secret manager instead of hard-coding them."))
+			out = append(out, tf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, lit, problem,
+				"Load the secret from process.env or a secret manager, and rotate it if it was committed."))
 		}
 	}
 	return out
@@ -669,7 +659,7 @@ func (tf *tsFile) checkPerformanceAndAI() []model.Finding {
 		if val == "" {
 			continue
 		}
-		if reJSPlaceholder.MatchString(val) || strings.Contains(strings.ToLower(val), "example.com") {
+		if lang.IsPlaceholderLiteral(val) {
 			out = append(out, tf.makeFinding("AOG-AI-005", "Placeholder literal",
 				model.CategoryAIDebris, model.SeverityMajor, lit,
 				fmt.Sprintf("Placeholder literal %q left in production code.", val),

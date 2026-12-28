@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 // BuildRunner implements lang.BuildRunner for TypeScript / JavaScript using `tsc --noEmit`
@@ -46,61 +48,37 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 
 func (*BuildRunner) ID() project.StackKind { return project.StackTypeScript }
 
-func (b *BuildRunner) effectiveEnv() map[string]string {
-	if b.env != nil {
-		return b.env
+func isTypeScriptFile(rel string) bool {
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".ts", ".tsx", ".mts", ".cts":
+		return true
 	}
-	env := make(map[string]string)
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok {
-			env[k] = v
-		}
-	}
-	return env
-}
-
-// locateNodeBin checks node_modules/.bin/<name> first (with .cmd on Windows), then falls back to PATH.
-func locateNodeBin(stackAbsRoot, name string, env map[string]string, isWindows bool) ([]string, bool) {
-	binDir := filepath.Join(stackAbsRoot, "node_modules", ".bin")
-	if isWindows {
-		for _, ext := range []string{".cmd", ".exe", ".bat"} {
-			p := filepath.Join(binDir, name+ext)
-			if info, err := os.Stat(p); err == nil && !info.IsDir() {
-				return []string{p}, true
-			}
-		}
-	} else {
-		p := filepath.Join(binDir, name)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return []string{p}, true
-		}
-	}
-	if tool, ok := project.LocateTool(name, env, isWindows); ok {
-		return tool.Command, true
-	}
-	return nil, false
+	return false
 }
 
 // Compile runs `tsc --noEmit --pretty false` when tsconfig.json is present, and again for each
 // project it references: plain tsc ignores "references", so a Vite-style root checks nothing.
-func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []string) (lang.BuildOutcome, error) {
+func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	// Skip when an Angular workspace uses `ng build` via the Angular runner.
 	if stack.HasFramework("angular") {
 		return lang.BuildOutcome{CompileOK: true}, nil
 	}
 	tsconfig := filepath.Join(stack.AbsRoot, "tsconfig.json")
 	if _, err := os.Stat(tsconfig); err != nil {
+		if !slices.ContainsFunc(changedFiles, isTypeScriptFile) {
+			return lang.BuildOutcome{CompileOK: true}, nil // plain JavaScript has no types to check
+		}
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"No tsconfig.json found; TypeScript type-check skipped."},
+			CompileOK:  true,
+			Unverified: []string{"No tsconfig.json found; TypeScript type-check skipped."},
 		}, nil
 	}
 
-	tscCmd, ok := locateNodeBin(stack.AbsRoot, "tsc", b.effectiveEnv(), runtime.GOOS == "windows")
+	tscCmd, ok := lang.LocateNodeBin(stack.AbsRoot, "tsc", lang.EnvOr(b.env), runtime.GOOS == "windows")
 	if !ok {
 		return lang.BuildOutcome{
-			CompileOK: true,
-			Notes:     []string{"tsc not found in node_modules/.bin or PATH; TypeScript type-check skipped."},
+			CompileOK:  true,
+			Unverified: []string{"tsc not found in node_modules/.bin or PATH; TypeScript type-check skipped."},
 		}, nil
 	}
 
@@ -108,10 +86,10 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	args = append(args, "--noEmit", "--pretty", "false")
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("tsc failed to start: %v", err)}}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: []string{fmt.Sprintf("tsc failed to start: %v", err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.BuildOutcome{CompileOK: false, Notes: []string{"tsc --noEmit timed out."}}, nil
+		return lang.BuildOutcome{CompileOK: false, Unverified: []string{"tsc --noEmit timed out."}}, nil
 	}
 	output, failed := res.Output, res.ExitCode != 0
 	configs, notes := referencedProjects(stack.AbsRoot)
@@ -128,7 +106,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 			continue
 		}
 		if res.TimedOut {
-			return lang.BuildOutcome{CompileOK: false, Notes: append(notes, "tsc -p "+cfg+" timed out.")}, nil
+			return lang.BuildOutcome{CompileOK: false, Unverified: append(notes, "tsc -p "+cfg+" timed out.")}, nil
 		}
 		if res.ExitCode != 0 {
 			failed = true
@@ -136,12 +114,12 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 		}
 	}
 	if !failed {
-		return lang.BuildOutcome{CompileOK: true, Notes: notes}, nil
+		return lang.BuildOutcome{CompileOK: true, Unverified: notes}, nil
 	}
 
 	findings := ParseTscOutput(output, stack.AbsRoot, stack.RelRoot)
 	if len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "tsconfig.json")
+		file := relpath.Join(stack.RelRoot, "tsconfig.json")
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-COMP-001",
 			Title:       "TypeScript compilation error",
@@ -155,7 +133,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "tsc-failed"),
 		})
 	}
-	return lang.BuildOutcome{CompileOK: false, Findings: findings, Notes: notes}, nil
+	return lang.BuildOutcome{CompileOK: false, Findings: findings, Unverified: notes}, nil
 }
 
 // RunAffectedTests executes Vitest or Jest in JSON mode on affected test files.
@@ -164,33 +142,33 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		return lang.TestOutcome{}, nil
 	}
 
-	env := b.effectiveEnv()
+	env := lang.EnvOr(b.env)
 	isWin := runtime.GOOS == "windows"
 	runnerKind := ""
 	var cmd []string
 	if stack.HasFramework("vitest") {
-		if c, ok := locateNodeBin(stack.AbsRoot, "vitest", env, isWin); ok {
+		if c, ok := lang.LocateNodeBin(stack.AbsRoot, "vitest", env, isWin); ok {
 			runnerKind = "vitest"
 			cmd = c
 		}
 	}
 	if runnerKind == "" && stack.HasFramework("jest") {
-		if c, ok := locateNodeBin(stack.AbsRoot, "jest", env, isWin); ok {
+		if c, ok := lang.LocateNodeBin(stack.AbsRoot, "jest", env, isWin); ok {
 			runnerKind = "jest"
 			cmd = c
 		}
 	}
 	if runnerKind == "" {
-		if c, ok := locateNodeBin(stack.AbsRoot, "vitest", env, isWin); ok {
+		if c, ok := lang.LocateNodeBin(stack.AbsRoot, "vitest", env, isWin); ok {
 			runnerKind = "vitest"
 			cmd = c
-		} else if c, ok := locateNodeBin(stack.AbsRoot, "jest", env, isWin); ok {
+		} else if c, ok := lang.LocateNodeBin(stack.AbsRoot, "jest", env, isWin); ok {
 			runnerKind = "jest"
 			cmd = c
 		}
 	}
 	if runnerKind == "" {
-		return lang.TestOutcome{Notes: []string{"No vitest/jest runner found in node_modules/.bin or PATH; JS/TS tests skipped."}}, nil
+		return lang.TestOutcome{Unverified: []string{"No vitest/jest runner found in node_modules/.bin or PATH; JS/TS tests skipped."}}, nil
 	}
 
 	maxFiles := opts.MaxClasses
@@ -201,13 +179,13 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		selected = SelectAffectedTSTests(stack, changedFiles, maxFiles)
 		if len(selected) == 0 {
-			return lang.TestOutcome{Notes: []string{"No affected JS/TS test files matched the edited files."}}, nil
+			return lang.TestOutcome{Unverified: []string{"No affected JS/TS test files matched the edited files."}}, nil
 		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "aog-jstest-*")
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("could not create test output temp dir: %v", err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("could not create test output temp dir: %v", err)}}, nil
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	jsonOut := filepath.Join(tmpDir, "results.json")
@@ -223,10 +201,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
-		return lang.TestOutcome{Notes: []string{fmt.Sprintf("%s failed to start: %v", runnerKind, err)}}, nil
+		return lang.TestOutcome{Unverified: []string{fmt.Sprintf("%s failed to start: %v", runnerKind, err)}}, nil
 	}
 	if res.TimedOut {
-		return lang.TestOutcome{Notes: []string{runnerKind + " timed out."}}, nil
+		return lang.TestOutcome{Unverified: []string{runnerKind + " timed out."}}, nil
 	}
 
 	var findings []model.Finding
@@ -234,9 +212,9 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		findings = append(findings, ParseVitestJestJSON(data, stack.AbsRoot, stack.RelRoot, runnerKind)...)
 	}
 	if res.ExitCode != 0 && len(findings) == 0 {
-		file := relOrDefault(stack.RelRoot, "package.json")
+		file := relpath.Join(stack.RelRoot, "package.json")
 		if len(selected) > 0 {
-			file = relOrDefault(stack.RelRoot, selected[0])
+			file = relpath.Join(stack.RelRoot, selected[0])
 		}
 		findings = append(findings, model.Finding{
 			RuleID:      "AOG-TEST-001",
@@ -267,7 +245,7 @@ func SelectAffectedTSTests(stack project.Stack, changedFiles []string, maxFiles 
 		if !isTSJSCodeFile(f) {
 			continue
 		}
-		rel := stripStackRelPrefix(f, stack.RelRoot)
+		rel := relpath.InStack(stack.RelRoot, f)
 		if an.IsTestFile(rel, &stack) {
 			abs := filepath.Join(stack.AbsRoot, filepath.FromSlash(rel))
 			if info, err := os.Stat(abs); err == nil && !info.IsDir() {
@@ -373,7 +351,7 @@ func ParseTscOutput(output, stackAbsRoot, stackRelRoot string) []model.Finding {
 			ln, _ := strconv.Atoi(m[2])
 			col, _ := strconv.Atoi(m[3])
 			msg := fmt.Sprintf("%s: %s", m[4], strings.TrimSpace(m[5]))
-			file := normalizeTSPath(m[1], stackAbsRoot, stackRelRoot)
+			file := relpath.FromTool(m[1], stackAbsRoot, stackRelRoot)
 			out = append(out, model.Finding{
 				RuleID:      "AOG-COMP-001",
 				Title:       "TypeScript compilation error",
@@ -413,6 +391,21 @@ type jsTestReport struct {
 	} `json:"testResults"`
 }
 
+var reJSStackFrame = regexp.MustCompile(`(?m)([^\s()]+):(\d+):(\d+)\)?\s*$`)
+
+// placeInStack returns the first line and column of file in a stack trace, or zeros.
+func placeInStack(stack, file, stackAbsRoot, stackRelRoot string) (line, col int) {
+	for _, m := range reJSStackFrame.FindAllStringSubmatch(stack, -1) {
+		raw := strings.TrimPrefix(m[1], "file://")
+		if relpath.FromTool(raw, stackAbsRoot, stackRelRoot) == file {
+			line, _ = strconv.Atoi(m[2])
+			col, _ = strconv.Atoi(m[3])
+			return line, col
+		}
+	}
+	return 0, 0
+}
+
 // ParseVitestJestJSON parses Vitest (`--reporter=json`) and Jest (`--json`) reports into AOG-TEST-001 findings.
 func ParseVitestJestJSON(data []byte, stackAbsRoot, stackRelRoot, engine string) []model.Finding {
 	var rep jsTestReport
@@ -421,7 +414,7 @@ func ParseVitestJestJSON(data []byte, stackAbsRoot, stackRelRoot, engine string)
 	}
 	var out []model.Finding
 	for _, suite := range rep.TestResults {
-		file := normalizeTSPath(suite.Name, stackAbsRoot, stackRelRoot)
+		file := relpath.FromTool(suite.Name, stackAbsRoot, stackRelRoot)
 		suiteHadFailedAssertion := false
 		for _, ar := range suite.AssertionResults {
 			if !strings.EqualFold(ar.Status, "failed") {
@@ -438,7 +431,10 @@ func ParseVitestJestJSON(data []byte, stackAbsRoot, stackRelRoot, engine string)
 				col = ar.Location.Column
 			}
 			rawMsg := strings.Join(ar.FailureMessages, "\n")
-			summary := firstNonEmptyLine(rawMsg)
+			if lineNo == 0 { // by default the reporters give the place only in the stack trace
+				lineNo, col = placeInStack(rawMsg, file, stackAbsRoot, stackRelRoot)
+			}
+			summary := lang.FailureMessage(rawMsg)
 			out = append(out, model.Finding{
 				RuleID:      "AOG-TEST-001",
 				Title:       "Failing JS/TS test",
@@ -451,7 +447,7 @@ func ParseVitestJestJSON(data []byte, stackAbsRoot, stackRelRoot, engine string)
 				Column:      col,
 				Message:     fmt.Sprintf("Test %q failed: %s", testName, summary),
 				Remediation: fmt.Sprintf("Fix the failing %s test or production regression.", engine),
-				Detail:      map[string]string{"test": testName, "stack": trimLines(rawMsg, 15)},
+				Detail:      map[string]string{"test": testName, "stack": lang.TrimLines(rawMsg, 15)},
 				Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, testName),
 			})
 		}
@@ -465,31 +461,14 @@ func ParseVitestJestJSON(data []byte, stackAbsRoot, stackRelRoot, engine string)
 				Engine:      engine,
 				Language:    "typescript",
 				File:        file,
-				Message:     firstNonEmptyLine(suite.Message),
+				Message:     lang.FailureMessage(suite.Message),
 				Remediation: fmt.Sprintf("Fix the test suite error reported by %s.", engine),
-				Detail:      map[string]string{"stack": trimLines(suite.Message, 15)},
+				Detail:      map[string]string{"stack": lang.TrimLines(suite.Message, 15)},
 				Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, "suite-error"),
 			})
 		}
 	}
 	return out
-}
-
-func firstNonEmptyLine(s string) string {
-	for _, l := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			return t
-		}
-	}
-	return "assertion failed"
-}
-
-func trimLines(s string, max int) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	if len(lines) > max {
-		lines = lines[:max]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func summarizeTSFailure(out string) string {
@@ -500,35 +479,4 @@ func summarizeTSFailure(out string) string {
 		}
 	}
 	return "TypeScript/JS build or test command failed."
-}
-
-func normalizeTSPath(raw, stackAbsRoot, stackRelRoot string) string {
-	p := strings.TrimSpace(raw)
-	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return relOrDefault(stackRelRoot, filepath.ToSlash(rel))
-		}
-	}
-	return relOrDefault(stackRelRoot, filepath.ToSlash(p))
-}
-
-func stripStackRelPrefix(relPath, stackRelRoot string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	if stackRelRoot == "" || stackRelRoot == "." {
-		return p
-	}
-	prefix := filepath.ToSlash(filepath.Clean(stackRelRoot)) + "/"
-	return strings.TrimPrefix(p, prefix)
-}
-
-func relOrDefault(relRoot, file string) string {
-	f := filepath.ToSlash(file)
-	if relRoot == "" || relRoot == "." {
-		return f
-	}
-	prefix := filepath.ToSlash(relRoot) + "/"
-	if strings.HasPrefix(f, prefix) {
-		return f
-	}
-	return filepath.ToSlash(filepath.Join(relRoot, f))
 }

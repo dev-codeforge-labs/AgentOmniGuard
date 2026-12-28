@@ -67,8 +67,8 @@ func TestReferencedProjectsAreTypeChecked(t *testing.T) {
 	if want := []string{"", "tsconfig.app.json", "tsconfig.node.json", "lib/tsconfig.json"}; !reflect.DeepEqual(tsc.projects, want) {
 		t.Errorf("checked %q, want %q", tsc.projects, want)
 	}
-	if len(out.Notes) != 1 || !strings.Contains(out.Notes[0], "app/tsconfig.json") {
-		t.Errorf("a project that needs tsc -b must be noted, got %q", out.Notes)
+	if len(out.Unverified) != 1 || !strings.Contains(out.Unverified[0], "app/tsconfig.json") {
+		t.Errorf("a project that needs tsc -b must be noted, got %q", out.Unverified)
 	}
 }
 

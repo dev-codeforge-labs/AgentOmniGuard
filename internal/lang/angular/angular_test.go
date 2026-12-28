@@ -191,3 +191,16 @@ func TestParseEsbuildWarningsAndErrorsWithoutLocation(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+func TestValidTemplatesAreNotSyntaxErrors(t *testing.T) {
+	for _, tpl := range []string{
+		"<tr mat-row *matRowDef=\"let row; columns: columnIds();\"></tr>\n",
+		"<p>{{ 'title' | transloco: { n: count() } }}</p>\n",
+		"@if (user(); as u) {\n<b [class.on]=\"u.age > 3 && !u.off\">{{ u.name ?? '-' }}</b>\n} @else {\n<i>none</i>\n}\n",
+		"<app-x (saved)=\"items.set([...items(), $event]); close()\" />\n",
+	} {
+		if f := analyzeNg(t, "src/app/a.component.html", tpl); len(f) != 0 {
+			t.Errorf("valid template reported: %+v\n%s", f, tpl)
+		}
+	}
+}

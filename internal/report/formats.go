@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/relpath"
 )
 
 const (
@@ -25,9 +26,9 @@ func RenderHumanMarkdown(result model.GateResult) string {
 	fmt.Fprintf(&sb, "- **Blocking:** %d\n", len(result.Blocking))
 	fmt.Fprintf(&sb, "- **Advisory:** %d\n", len(result.Advisory))
 	fmt.Fprintf(&sb, "- **Elapsed:** %s\n", result.Elapsed.Round(time.Millisecond))
-	if len(result.Notes) > 0 {
-		sb.WriteString("\n## Notes\n\n")
-		for _, n := range result.Notes {
+	if len(result.Unverified) > 0 {
+		sb.WriteString("\n## Not verified\n\n")
+		for _, n := range result.Unverified {
 			fmt.Fprintf(&sb, "- %s\n", n)
 		}
 	}
@@ -41,7 +42,7 @@ func RenderHumanMarkdown(result model.GateResult) string {
 		SortByRank(sorted)
 		fmt.Fprintf(&sb, "\n## %s\n\n", title)
 		for i, f := range sorted {
-			loc := slashPath(f.File)
+			loc := relpath.Slash(f.File)
 			if f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", loc, f.Line)
 			}
@@ -90,7 +91,7 @@ func WriteHumanReport(reportsDir string, result model.GateResult, now time.Time)
 // RenderJSON serializes a GateResult with forward-slash paths.
 func RenderJSON(result model.GateResult) (string, error) {
 	normalized := result
-	normalized.FullReportPath = slashPath(result.FullReportPath)
+	normalized.FullReportPath = relpath.Slash(result.FullReportPath)
 	normalized.Blocking = normalizeFindingPaths(result.Blocking)
 	normalized.Advisory = normalizeFindingPaths(result.Advisory)
 	var buf bytes.Buffer
@@ -106,7 +107,7 @@ func RenderJSON(result model.GateResult) (string, error) {
 func normalizeFindingPaths(in []model.Finding) []model.Finding {
 	out := make([]model.Finding, len(in))
 	for i, f := range in {
-		f.File = slashPath(f.File)
+		f.File = relpath.Slash(f.File)
 		out[i] = f
 	}
 	return out
@@ -200,7 +201,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) (string, error) {
 		}
 		if f.File != "" {
 			pl := sarifPhysicalLocation{
-				ArtifactLocation: sarifArtifactLocation{URI: slashPath(f.File)},
+				ArtifactLocation: sarifArtifactLocation{URI: relpath.Slash(f.File)},
 			}
 			if f.Line > 0 {
 				reg := &sarifRegion{StartLine: f.Line}

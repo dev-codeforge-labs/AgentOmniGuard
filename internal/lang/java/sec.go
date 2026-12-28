@@ -12,9 +12,8 @@ import (
 )
 
 var (
-	reChecksumName  = regexp.MustCompile(`(?i)(checksum|etag|cache|hash|fingerprint|digest)`)
-	reSecretVarName = regexp.MustCompile(`(?i)(token|password|passwd|pwd|secret|salt|nonce|otp|session|api[_-]?key|access[_-]?key|private[_-]?key|credential)`)
-	reWeakCipher    = regexp.MustCompile(`(?i)^(DES|DESede|RC2|RC4|Blowfish|AES$|.*/ECB/.*)`)
+	reChecksumName = regexp.MustCompile(`(?i)(checksum|etag|cache|hash|fingerprint|digest)`)
+	reWeakCipher   = regexp.MustCompile(`(?i)^(DES|DESede|RC2|RC4|Blowfish|AES$|.*/ECB/.*)`)
 )
 
 func (jf *javaFile) checkSecurity() []model.Finding {
@@ -348,7 +347,7 @@ func (jf *javaFile) sec006PredictableRandom() []model.Finding {
 		for _, vd := range jf.descendantsOfType(m, "variable_declarator") {
 			nameNode := jf.childByField(vd, "name")
 			valNode := jf.childByField(vd, "value")
-			if nameNode != nil && valNode != nil && reSecretVarName.MatchString(jf.text(nameNode)) && isWeakRand(jf.text(valNode)) {
+			if nameNode != nil && valNode != nil && secrets.NeedsStrongRandom(jf.text(nameNode)) && isWeakRand(jf.text(valNode)) {
 				out = append(out, jf.makeFinding("AOG-SEC-006", "Predictable randomness for secrets",
 					model.CategorySecurity, model.SeverityMajor, vd,
 					fmt.Sprintf("Secret-shaped variable '%s' uses a non-cryptographic random generator.", jf.text(nameNode)),
@@ -360,7 +359,7 @@ func (jf *javaFile) sec006PredictableRandom() []model.Finding {
 			right := jf.childByField(assign, "right")
 			if left != nil && right != nil {
 				target := strings.TrimPrefix(strings.TrimSpace(jf.text(left)), "this.")
-				if reSecretVarName.MatchString(target) && isWeakRand(jf.text(right)) {
+				if secrets.NeedsStrongRandom(target) && isWeakRand(jf.text(right)) {
 					out = append(out, jf.makeFinding("AOG-SEC-006", "Predictable randomness for secrets",
 						model.CategorySecurity, model.SeverityMajor, assign,
 						fmt.Sprintf("Secret-shaped variable '%s' assigned a non-cryptographic random value.", target),
@@ -368,7 +367,7 @@ func (jf *javaFile) sec006PredictableRandom() []model.Finding {
 				}
 			}
 		}
-		if reSecretVarName.MatchString(methodName) {
+		if secrets.NeedsStrongRandom(methodName) {
 			for _, ret := range jf.descendantsOfType(m, "return_statement") {
 				if isWeakRand(jf.text(ret)) {
 					out = append(out, jf.makeFinding("AOG-SEC-006", "Predictable randomness for secrets",
@@ -513,33 +512,23 @@ func (jf *javaFile) sec008HardcodedSecrets() []model.Finding {
 	for _, lit := range jf.descendantsOfType(jf.tree.Root(), "string_literal", "text_block") {
 		val := unquoteJavaString(jf.text(lit))
 		sl, _ := jf.linesOf(lit)
-		if formats := secrets.FindKnownFormats(val); len(formats) > 0 {
-			reportedLines[sl] = true
-			out = append(out, jf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-				model.CategorySecret, sev, lit,
-				fmt.Sprintf("String literal contains a %s.", formats[0].Kind),
-				"Load the secret from an environment variable or secret manager and rotate it if committed."))
-			continue
-		}
+		var varName string
 		if parent := lit.Parent(); parent != nil {
-			pt := jf.nodeType(parent)
-			var varName string
-			if pt == "variable_declarator" {
+			switch jf.nodeType(parent) {
+			case "variable_declarator":
 				if nn := jf.childByField(parent, "name"); nn != nil {
 					varName = jf.text(nn)
 				}
-			} else if pt == "assignment_expression" {
+			case "assignment_expression":
 				if ln := jf.childByField(parent, "left"); ln != nil {
 					varName = simpleType(jf.text(ln))
 				}
 			}
-			if varName != "" && !reportedLines[sl] && secrets.IsHardcodedSecret(varName, val) {
-				reportedLines[sl] = true
-				out = append(out, jf.makeFinding("AOG-SEC-008", "Hard-coded secret",
-					model.CategorySecret, sev, parent,
-					fmt.Sprintf("Hard-coded secret literal assigned to '%s'.", varName),
-					"Load the credential from configuration/environment or a secret manager instead of hard-coding it."))
-			}
+		}
+		if problem := secrets.InCode(varName, val); problem != "" && !reportedLines[sl] {
+			reportedLines[sl] = true
+			out = append(out, jf.makeFinding("AOG-SEC-008", "Hard-coded secret", model.CategorySecret, sev, lit, problem,
+				"Load the secret from configuration, an environment variable or a secret manager, and rotate it if it was committed."))
 		}
 	}
 	return out
@@ -635,7 +624,7 @@ func (jf *javaFile) sec010SensitiveLogging() []model.Finding {
 		for _, arg := range ci.args {
 			for _, id := range jf.descendantsOfType(arg, "identifier") {
 				name := jf.text(id)
-				if secrets.LooksLikeSecretName(name) {
+				if secrets.NamesSecretHolder(name) {
 					out = append(out, jf.makeFinding("AOG-SEC-010", "Sensitive data logged",
 						model.CategorySecurity, model.SeverityMajor, call,
 						fmt.Sprintf("Sensitive identifier '%s' is passed to %s.%s().", name, ci.receiver, ci.name),

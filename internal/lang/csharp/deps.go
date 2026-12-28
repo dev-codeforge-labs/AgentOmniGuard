@@ -3,10 +3,8 @@ package csharp
 import (
 	"context"
 	"encoding/xml"
-	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
@@ -25,43 +23,23 @@ func NewDeepAnalyzer() *DeepAnalyzer { return &DeepAnalyzer{} }
 func (*DeepAnalyzer) Name() string { return "csharp-nuget-osv" }
 
 func (a *DeepAnalyzer) Analyze(ctx context.Context, req lang.DeepRequest) ([]model.Finding, []string, error) {
-	var findings []model.Finding
-	var notes []string
+	findings, unverified := deps.ManifestCheck{
+		ProjectRoot:  req.ProjectRoot,
+		ChangedFiles: req.ChangedFiles,
+		Baselines:    req.Baselines,
+		Config:       req.Config,
+		Client:       a.Client,
+		Parse:        parseManifest,
+	}.Run(ctx)
+	return findings, unverified, nil
+}
 
-	osvEnabled := req.Config == nil || req.Config.Deps.OSV.Enabled
-	timeout := 5 * time.Second
-	if req.Config != nil && req.Config.Deps.OSV.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.Config.Deps.OSV.TimeoutSeconds) * time.Second
+func parseManifest(rel string, data []byte) ([]deps.Dependency, bool) {
+	ext := strings.ToLower(filepath.Ext(rel))
+	if ext != ".csproj" && !strings.EqualFold(filepath.Base(rel), "Directory.Packages.props") {
+		return nil, false
 	}
-	client := a.Client
-	if client == nil && osvEnabled {
-		client = deps.NewOSVClient(timeout)
-	}
-
-	for _, rel := range req.ChangedFiles {
-		ext := strings.ToLower(filepath.Ext(rel))
-		base := strings.ToLower(filepath.Base(rel))
-		if ext != ".csproj" && base != "directory.packages.props" {
-			continue
-		}
-		abs := filepath.Join(req.ProjectRoot, filepath.FromSlash(rel))
-		curBytes, err := os.ReadFile(abs)
-		if err != nil {
-			continue
-		}
-		baseDeps := ParseCsprojDependencies([]byte(req.Baselines[rel]))
-		curDeps := ParseCsprojDependencies(curBytes)
-		diffF, changed := deps.CheckDiff(rel, baseDeps, curDeps)
-		findings = append(findings, diffF...)
-		if osvEnabled && len(changed) > 0 && client != nil {
-			osvF, note := deps.CheckOSV(ctx, client, rel, changed)
-			findings = append(findings, osvF...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-		}
-	}
-	return findings, notes, nil
+	return ParseCsprojDependencies(data), true
 }
 
 type csprojXML struct {

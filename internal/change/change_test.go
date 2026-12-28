@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -427,5 +428,35 @@ func TestSuppressionWithoutReasonHasNoEffect(t *testing.T) {
 	// One that was already there is not the session's doing.
 	if got := rules(silent, silent+"y = 2\n"); got != "" {
 		t.Errorf("suppression from before the session: %q", got)
+	}
+}
+
+func TestDirtyFilesWithUnusualNames(t *testing.T) {
+	const status = "?? a -> b.go\x00 M \"quoted\".go\x00R  new name.go\x00old name.go\x00C  copy.go\x00source.go\x00 M  lead.go\x00?? \xc3\xb1.go\x00"
+	want := []string{"a -> b.go", `"quoted".go`, "new name.go", "old name.go", "copy.go", " lead.go", "ñ.go"}
+	if got := parseStatus(status); !slices.Equal(got, want) {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
+// warningGit answers like a git that also complains on stderr.
+type warningGit struct{ proc.OSRunner }
+
+func (warningGit) Run(_ context.Context, req proc.Request) (proc.Result, error) {
+	const warning = "warning: unable to access '/root/.config/git/attributes': Permission denied\n"
+	out := map[string]string{"rev-parse": "\n", "status": "?? a.go\x00", "show": "package a\n"}[req.Command[3]]
+	if !req.SplitStderr {
+		return proc.Result{Output: warning + out}, nil
+	}
+	return proc.Result{Output: out, Stderr: warning}, nil
+}
+
+func TestGitWarningsStayOutOfPathsAndContent(t *testing.T) {
+	git := NewGitClient(warningGit{}, t.TempDir(), 0)
+	if dirty, err := git.DirtyFiles(context.Background()); err != nil || !slices.Equal(dirty, []string{"a.go"}) {
+		t.Errorf("dirty files: %q, %v", dirty, err)
+	}
+	if text, ok, err := git.ShowHEAD(context.Background(), "a.go"); err != nil || !ok || text != "package a\n" {
+		t.Errorf("baseline: %q, %v, %v", text, ok, err)
 	}
 }
