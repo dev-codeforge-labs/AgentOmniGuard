@@ -303,3 +303,34 @@ func TestFastGateBudgetExhaustionNeverBlocks(t *testing.T) {
 		t.Errorf("expected budget exhaustion note, got %v", res.Notes)
 	}
 }
+
+type panickingAnalyzer struct{ slowAnalyzer }
+
+func (panickingAnalyzer) AnalyzeFile(context.Context, lang.FileContext) ([]model.Finding, error) {
+	panic("boom")
+}
+
+func TestPanicInAnalyzerFailsOpen(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	for _, name := range []string{"a.go", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("k = \"AKIAIOSFODNN7EXAMPLE\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Default()
+	reg := lang.NewRegistry()
+	reg.RegisterAnalyzer(panickingAnalyzer{})
+
+	findings, _, notes := RunFastPipeline(context.Background(), paths, &cfg, project.Repository{}, reg, []FileUnderCheck{
+		{AbsPath: filepath.Join(root, "a.go"), RelPath: "a.go"},
+		{AbsPath: filepath.Join(root, "b.txt"), RelPath: "b.txt"},
+	})
+	if len(notes) != 1 || !strings.Contains(notes[0], "a.go") || !strings.Contains(notes[0], "boom") {
+		t.Errorf("expected one note naming the file and the panic, got %v", notes)
+	}
+	if len(findings) != 1 || findings[0].File != "b.txt" {
+		t.Errorf("the other file must still be checked, got %+v", findings)
+	}
+}

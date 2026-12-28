@@ -131,7 +131,9 @@ func buildMarkdown(req Request, cfg config.Config) string {
 		if err != nil {
 			continue
 		}
-		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		// Redact before truncating so a cut cannot hide the end of a multi-line secret.
+		content := secrets.RedactFile(rel, strings.ReplaceAll(string(data), "\r\n", "\n"))
+		lines := strings.Split(content, "\n")
 		truncated := false
 		if len(lines) > maxLines {
 			lines = lines[:maxLines]

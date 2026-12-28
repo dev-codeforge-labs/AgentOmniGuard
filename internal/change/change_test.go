@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -351,5 +352,52 @@ func TestTrackerConcurrentUpdatesAndRealGit(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.SessionDir("concurrent-sess")); !os.IsNotExist(err) {
 		t.Fatal("expected session dir removed after ClearState")
+	}
+}
+
+func TestGitClientInSubfolderOfRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available on PATH")
+	}
+	repo := t.TempDir()
+	sub := filepath.Join(repo, "back end", "año")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "core.autocrlf=false"}, args...)...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write(filepath.Join(sub, "src", "a.go"), "sub\n")
+	write(filepath.Join(repo, "src", "a.go"), "root\n")
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-qm", "base")
+	write(filepath.Join(sub, "src", "a.go"), "sub 2\n")
+	write(filepath.Join(sub, "new file.go"), "new\n")
+	write(filepath.Join(repo, "src", "a.go"), "root 2\n")
+
+	client := NewGitClient(proc.NewRunner(), sub, 5*time.Second)
+	dirty, err := client.DirtyFiles(context.Background())
+	sort.Strings(dirty)
+	if err != nil || strings.Join(dirty, "|") != "new file.go|src/a.go" {
+		t.Errorf("DirtyFiles = %q, %v; want only the project's files, relative to it", dirty, err)
+	}
+	if text, found, err := client.ShowHEAD(context.Background(), "src/a.go"); err != nil || !found || text != "sub\n" {
+		t.Errorf("ShowHEAD = %q, %v, %v; want the project's own file", text, found, err)
+	}
+	rootDirty, err := NewGitClient(proc.NewRunner(), repo, 5*time.Second).DirtyFiles(context.Background())
+	if err != nil || len(rootDirty) != 3 {
+		t.Errorf("DirtyFiles at the root = %q, %v; want 3 files", rootDirty, err)
 	}
 }

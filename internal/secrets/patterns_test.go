@@ -31,3 +31,100 @@ func TestIsSecretShapedAndPlaceholders(t *testing.T) {
 		t.Error("non-secret identifier name should not be flagged")
 	}
 }
+
+func TestIsHardcodedSecretIgnoresNamesAboutSecrets(t *testing.T) {
+	for name, value := range map[string]string{
+		"TOKEN_HEADER":     "X-Auth-Token",
+		"passwordField":    "passwordConfirmation",
+		"PASSWORD_PARAM":   "password_confirmation",
+		"TOKEN_URL":        "/oauth2/token/refresh",
+		"tokenEndpoint":    "https://id.example.com/token",
+		"TOKEN_KEY":        "app.auth.token",
+		"ACCESS_TOKEN":     "access_token",
+		"refreshToken":     "refreshToken",
+		"passwordLabel":    "Introduce tu password",
+		"ErrWrongPassword": "the password is not valid",
+	} {
+		if IsHardcodedSecret(name, value) {
+			t.Errorf("%s = %q is not a secret", name, value)
+		}
+	}
+	for name, value := range map[string]string{
+		"apiKey":        "live_9876543210abcdef",
+		"dbPassword":    "Sup3rS3cretPw99",
+		"DB_PASSWORD":   "correcthorsebattery",
+		"token":         "Bearer abcdef1234567890",
+		"clientSecret":  "kX9-qq.Zt_77",
+		"user.password": "hunter2hunter2",
+	} {
+		if !IsHardcodedSecret(name, value) {
+			t.Errorf("%s = %q must still be reported", name, value)
+		}
+	}
+}
+
+func TestRedactFileMasksConfigurationByKey(t *testing.T) {
+	cases := []struct {
+		file, content string
+		hidden, kept  []string
+	}{
+		{".env", "# local\nDB_PASSWORD=Sup3rS3cretPw99\nexport STRIPE=sk_abc\nSMTP_PASS='p w'\nPORT=8080\nDEBUG=true\n",
+			[]string{"Sup3rS3cretPw99", "sk_abc", "p w"}, []string{"# local", "DB_PASSWORD=", "PORT=8080", "DEBUG=true"}},
+		{"application.yml", "spring:\n  datasource:\n    url: jdbc:postgresql://db/app\n    password: hunter\n  jwt:\n    token-validity-seconds: 3600\n    signing-key: |\n      lineone\n      linetwo\n    other: ok\n  api-tokens:\n  - firsttok\n  - secondtok\n  name: demo\n  ref: ${DB_PASSWORD}\n  secret: ${S:fallbackpw}\n",
+			[]string{"hunter", "lineone", "linetwo", "firsttok", "secondtok", "fallbackpw"},
+			[]string{"jdbc:postgresql://db/app", "token-validity-seconds: 3600", "other: ok", "name: demo", "${DB_PASSWORD}"}},
+		{"appsettings.json", "{\n  \"ConnectionStrings\": { \"Default\": \"Server=db;User=sa;Password=letmein;Timeout=5\" },\n  \"ApiKey\": \"abc\",\n  \"Title\": \"Shop\"\n}\n",
+			[]string{"letmein", `"abc"`}, []string{"Server=db", `"Title": "Shop"`}},
+		{"db.properties", "db.user=app\ndb.password=x y z\n", []string{"x y z"}, []string{"db.user=app"}},
+	}
+	for _, c := range cases {
+		got := RedactFile(c.file, c.content)
+		for _, h := range c.hidden {
+			if strings.Contains(got, h) {
+				t.Errorf("%s: %q leaked:\n%s", c.file, h, got)
+			}
+		}
+		for _, k := range c.kept {
+			if !strings.Contains(got, k) {
+				t.Errorf("%s: %q should have been kept:\n%s", c.file, k, got)
+			}
+		}
+	}
+}
+
+func TestRedactMasksAssignedSecretsButKeepsCode(t *testing.T) {
+	leaks := []string{
+		`String password = "hunter";`,
+		`const PASSWORD: &str = "hunter";`,
+		`const password: string = 'hunter'`,
+		`{"password": "hunter"}`,
+		`props.put("db.password", "hunter");`,
+		`<property name="password" value="hunter"/>`,
+		`<password>hunter</password>`,
+		`ran with DB_PASSWORD=hunter and it failed`,
+		`mysql --password hunter`,
+		`Server=db;Password=hunter;Timeout=5`,
+		`password: hunter2hunter`,
+		`Authorization: Bearer hunter1234567890`,
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIhunterAAAA\nBBBB\n-----END RSA PRIVATE KEY-----",
+		`k = "-----BEGIN PRIVATE KEY-----\nMIIhunter\n-----END PRIVATE KEY-----"`,
+	}
+	for _, text := range leaks {
+		if got := Redact(text, nil); strings.Contains(got, "hunter") {
+			t.Errorf("leaked: %s", got)
+		}
+	}
+	for _, code := range []string{
+		"func login(user string, password string) error {",
+		"interface Login { password: string; token: Token }",
+		"this.password = password;",
+		"token := strings.TrimSpace(r.Header.Get(name))",
+		`tokenHeader = "X-Auth-Token"`,
+		`password: ${DB_PASSWORD}`,
+		`String password = "${db.password}";`,
+	} {
+		if got := Redact(code, nil); got != code {
+			t.Errorf("code was altered:\n  %s\n  %s", code, got)
+		}
+	}
+}

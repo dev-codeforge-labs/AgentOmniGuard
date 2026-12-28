@@ -148,7 +148,7 @@ func (g *PostEditGate) seedEndOfTurnState(ctx context.Context, sessionID string,
 			known[rel] = HashFile(filepath.Join(g.Paths.ProjectRoot(), filepath.FromSlash(rel)))
 		}
 	}
-	_ = store.SaveIfAbsent(sessionID, EndOfTurnState{Version: 1, KnownHashes: known})
+	_ = store.SaveIfAbsent(sessionID, EndOfTurnState{Version: 1, KnownHashes: known, TurnOpen: true})
 }
 
 func (g *PostEditGate) registry() *lang.Registry {
@@ -209,6 +209,13 @@ func RunFastPipeline(
 				budgetMu.Unlock()
 				return
 			}
+			// A panic in this goroutine is out of reach of cli.FailOpen and would kill the
+			// process with exit code 2, which Claude Code reads as BLOCK.
+			defer func() {
+				if r := recover(); r != nil {
+					results[idx] = fileOut{note: panicNote(item.RelPath, r)}
+				}
+			}()
 			fnd, sup, note := AnalyzeFileLocal(ctx, paths, cfg, repo, reg, item)
 			results[idx] = fileOut{findings: fnd, sups: sup, note: note}
 		}(i, f)
@@ -226,6 +233,10 @@ func RunFastPipeline(
 		notes = append(notes, "Some checks were skipped: time budget exhausted (fast gate).")
 	}
 	return findings, newSups, notes
+}
+
+func panicNote(relPath string, r any) string {
+	return fmt.Sprintf("Internal error while analyzing %s; its checks were skipped: %v", filepath.ToSlash(relPath), r)
 }
 
 // AnalyzeFileLocal runs all applicable file-local checks (cross-language + matching lang.Analyzers)

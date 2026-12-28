@@ -66,7 +66,7 @@ A single repository may contain multiple language stacks simultaneously (e.g. `b
 ## 4. Configuration, State, Rule IDs & Suppressions
 
 - **Config files & precedence:** Built-in defaults → `~/.agentomniguard/config.yml` → `<project>/agentomniguard.yml` → `AGENTOMNIGUARD_<SECTION>_<KEY>` env vars → CLI flags.
-- **Recursion guard:** `AGENTOMNIGUARD_DISABLED=1` env var or `<project>/.agentomniguard/disabled` marker file.
+- **Recursion guard:** `AGENTOMNIGUARD_DISABLED=1` env var or `<project>/.agentomniguard/disabled` marker file. The marker is honored only if it exists before the session's first hook; one created mid-session is ignored and reported as `AOG-SUP-003`.
 - **State layout:** `<project>/.agentomniguard/` with self-ignoring `.gitignore` (`*`), `cache/`, `state/<session>/`, `reports/`, `handoff/`, `logs/agentomniguard.log`.
 - **Rule IDs:** `AOG-<FAMILY>-<NNN>` (`AOG-SYN-001`, `AOG-SEC-001`, `AOG-PERF-001`, `AOG-REL-001`, `AOG-CONC-001`, `AOG-RES-001`, `AOG-SPR-001`, `AOG-TST-001`, `AOG-AI-001`, `AOG-DEP-001`, `AOG-API-001`, `AOG-DB-001`, `AOG-CFG-001`, `AOG-ARCH-001`, `AOG-SUP-001..003`, plus language-specific families such as `AOG-GO-*`, `AOG-CS-*`, `AOG-PY-*`, `AOG-RS-*`, `AOG-TS-*`, `AOG-REACT-*`, `AOG-NG-*`).
 - **Inline suppressions:**

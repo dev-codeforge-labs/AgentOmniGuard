@@ -533,7 +533,7 @@ func (jf *javaFile) sec008HardcodedSecrets() []model.Finding {
 					varName = simpleType(jf.text(ln))
 				}
 			}
-			if varName != "" && !reportedLines[sl] && secrets.IsSecretShaped(varName, val) {
+			if varName != "" && !reportedLines[sl] && secrets.IsHardcodedSecret(varName, val) {
 				reportedLines[sl] = true
 				out = append(out, jf.makeFinding("AOG-SEC-008", "Hard-coded secret",
 					model.CategorySecret, sev, parent,

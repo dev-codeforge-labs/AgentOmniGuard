@@ -143,3 +143,41 @@ func TestLoopGuardPersistsAcrossCallsAndWritesHandoffOnHalt(t *testing.T) {
 		t.Errorf("expected 1 halt notification, got %+v", notifier.events)
 	}
 }
+
+func TestOscillationNeedsContentToComeBack(t *testing.T) {
+	record := func(hashes ...string) RunRecord {
+		files := map[string]string{}
+		for i, h := range hashes {
+			if h != "" {
+				files[string(rune('a'+i))+".go"] = h
+			}
+		}
+		return RunRecord{FileHashes: files}
+	}
+	cases := []struct {
+		name string
+		runs []RunRecord
+		want bool
+	}{
+		{"one file improves, the other is untouched", []RunRecord{record("a1", "b"), record("a2", "b"), record("a3", "b")}, false},
+		{"A -> B -> A", []RunRecord{record("a1", "b"), record("a2", "b"), record("a1", "b")}, true},
+		{"came back earlier, now moving on", []RunRecord{record("a1", "b1"), record("a2", "b1"), record("a1", "b1"), record("a1", "b2")}, false},
+		{"file absent from the runs in between", []RunRecord{record("a1", "b1"), record("", "b2"), record("a1", "b3")}, false},
+	}
+	for _, c := range cases {
+		if got := isOscillation(c.runs, 6); got != c.want {
+			t.Errorf("%s: isOscillation = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestNoOpRetryIsStagnation(t *testing.T) {
+	run := RunRecord{BlockingSignature: "s", FileHashes: map[string]string{"a.go": "h"}}
+	other := RunRecord{BlockingSignature: "s2", FileHashes: run.FileHashes}
+	if !isNoOpRetry([]RunRecord{run, run}) {
+		t.Error("same content and same findings twice in a row is a no-op retry")
+	}
+	if isNoOpRetry([]RunRecord{run, other}) || isNoOpRetry([]RunRecord{run}) {
+		t.Error("different findings, or a first run, are not a no-op retry")
+	}
+}

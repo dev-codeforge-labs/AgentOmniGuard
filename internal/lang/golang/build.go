@@ -49,7 +49,11 @@ func (b *BuildRunner) effectiveEnv() map[string]string {
 	return env
 }
 
-// Compile runs `go vet` on the affected Go packages (which compiles AND checks vet diagnostics).
+// maxDependentPatterns bounds the command line; Windows rejects one longer than 32k characters.
+const maxDependentPatterns = 300
+
+// Compile runs `go vet` on the edited Go packages (which compiles AND checks vet diagnostics) and
+// type-checks the packages that depend on them, where a changed signature shows up.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	tool, ok := project.LocateTool("go", b.effectiveEnv(), runtime.GOOS == "windows")
 	if !ok {
@@ -74,8 +78,33 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 	if res.TimedOut {
 		return lang.BuildOutcome{CompileOK: false, Notes: []string{"go vet timed out."}}, nil
 	}
+	var notes []string
+	if res.ExitCode == 0 && pkgs[0] != "./..." {
+		deps, err := b.findDependents(ctx, tool.Command, stack, pkgs)
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("Packages that depend on the edited ones were not checked: %v", err))
+		}
+		if len(deps.all) > maxDependentPatterns {
+			notes = append(notes, fmt.Sprintf("Only %d of the %d packages that depend on the edited ones were checked.", maxDependentPatterns, len(deps.all)))
+			deps.all = deps.all[:maxDependentPatterns]
+		}
+		if len(deps.all) > 0 {
+			// Selecting one analyzer keeps the type check but leaves out old vet warnings in
+			// packages this session did not edit.
+			args := append([]string{}, tool.Command...)
+			args = append(args, "vet", "-buildtag")
+			args = append(args, deps.all...)
+			res, err = b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+			if err != nil {
+				return lang.BuildOutcome{CompileOK: true, Notes: append(notes, fmt.Sprintf("go vet invocation failed: %v", err))}, nil
+			}
+			if res.TimedOut {
+				return lang.BuildOutcome{CompileOK: false, Notes: append(notes, "go vet timed out.")}, nil
+			}
+		}
+	}
 	if res.ExitCode == 0 {
-		return lang.BuildOutcome{CompileOK: true}, nil
+		return lang.BuildOutcome{CompileOK: true, Notes: notes}, nil
 	}
 
 	findings := ParseGoCompilerOutput(res.Output, stack.RelRoot)
@@ -94,10 +123,10 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "go-vet-failed"),
 		})
 	}
-	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
+	return lang.BuildOutcome{CompileOK: false, Findings: findings, Notes: notes}, nil
 }
 
-// RunAffectedTests runs `go test -json -count=1` on the affected Go packages.
+// RunAffectedTests runs `go test -json -count=1` on the edited Go packages and their direct importers.
 func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack, changedFiles []string, opts lang.TestOptions) (lang.TestOutcome, error) {
 	if strings.EqualFold(opts.Scope, "none") {
 		return lang.TestOutcome{}, nil
@@ -111,13 +140,24 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	if maxPkgs <= 0 {
 		maxPkgs = 20
 	}
-	var pkgs []string
+	var pkgs, notes []string
 	if strings.EqualFold(opts.Scope, "all") {
 		pkgs = []string{"./..."}
 	} else {
 		pkgs = affectedGoPackages(stack, changedFiles, maxPkgs)
 		if len(pkgs) == 0 {
 			return lang.TestOutcome{Notes: []string{"No affected Go packages matched the edited files."}}, nil
+		}
+		if pkgs[0] != "./..." {
+			deps, err := b.findDependents(ctx, tool.Command, stack, pkgs)
+			if err != nil {
+				notes = append(notes, fmt.Sprintf("Tests of packages that import the edited ones were not run: %v", err))
+			}
+			pkgs = append(pkgs, deps.direct...) // edited packages first, so the cap drops importers
+			if len(pkgs) > maxPkgs {
+				notes = append(notes, fmt.Sprintf("Only %d of the %d affected Go packages were tested (tests.maxClasses).", maxPkgs, len(pkgs)))
+				pkgs = pkgs[:maxPkgs]
+			}
 		}
 	}
 
@@ -153,7 +193,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 			})
 		}
 	}
-	return lang.TestOutcome{Findings: findings}, nil
+	return lang.TestOutcome{Findings: findings, Notes: notes}, nil
 }
 
 func affectedGoPackages(stack project.Stack, changedFiles []string, maxPkgs int) []string {
@@ -193,8 +233,9 @@ func affectedGoPackages(stack project.Stack, changedFiles []string, maxPkgs int)
 
 // --- Go compiler / go vet output parser ---
 
-// Matches `path/to/file.go:12:5: undefined: foo` or `path\to\file.go:12: message`
-var reGoDiag = regexp.MustCompile(`^([^\s:]+\.go):(\d+):(?:(\d+):)?\s*(.+)$`)
+// Matches `path/to/file.go:12:5: undefined: foo` or `path\to\file.go:12: message`; go vet puts
+// `vet: ` (`vet.exe: ` on Windows) before type errors.
+var reGoDiag = regexp.MustCompile(`^(?:vet(?:\.exe)?:\s+)?([^\s:]+\.go):(\d+):(?:(\d+):)?\s*(.+)$`)
 
 // ParseGoCompilerOutput parses `go build` / `go vet` error diagnostics into BLOCKER findings.
 func ParseGoCompilerOutput(output, stackRelRoot string) []model.Finding {
@@ -205,7 +246,7 @@ func ParseGoCompilerOutput(output, stackRelRoot string) []model.Finding {
 		if m := reGoDiag.FindStringSubmatch(line); m != nil {
 			ln, _ := strconv.Atoi(m[2])
 			col, _ := strconv.Atoi(m[3])
-			rel := relOrDefault(stackRelRoot, filepath.ToSlash(strings.TrimPrefix(m[1], "./")))
+			rel := relOrDefault(stackRelRoot, strings.TrimPrefix(filepath.ToSlash(m[1]), "./"))
 			msg := strings.TrimSpace(m[4])
 			out = append(out, model.Finding{
 				RuleID:      "AOG-COMP-001",

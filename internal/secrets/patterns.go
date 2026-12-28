@@ -22,6 +22,24 @@ type formatRule struct {
 
 var (
 	secretNameRe = regexp.MustCompile(`(?i)(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|token|private[_-]?key|credentials)`)
+
+	// Last words of a name that is about a secret without holding one (tokenUrl, PASSWORD_FIELD).
+	notSecretEndings = []string{
+		"uri", "url", "endpoint", "header", "headername", "name", "type", "validity", "validityseconds",
+		"validityinseconds", "expiration", "expiry", "ttl", "timeout", "enabled", "path", "location", "file",
+		"algorithm", "length", "size", "prefix", "issuer", "storetype", "mode", "format", "parameter", "param",
+		"cookie", "attribute", "strategy", "provider", "policy", "store",
+		"field", "label", "placeholder", "message", "msg", "prompt", "hint", "title", "error", "property",
+		"claim", "selector", "column", "regex", "pattern", "scope", "envvar", "route",
+	}
+
+	// Values that are a URL, a path, a number or a switch rather than a credential.
+	notSecretValueRe = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://.*|classpath:.*|file:.*|[./~].*|-?\d+(?:\.\d+)?[a-z]{0,2}|true|false|on|off|yes|no|none|null)$`)
+
+	// Several plain words joined by separators: "X-Auth-Token", "app.auth.token".
+	wordyIdentifierRe = regexp.MustCompile(`^[A-Za-z]+(?:[._:/-][A-Za-z]+)+$`)
+	authSchemeRe      = regexp.MustCompile(`(?i)^(?:bearer|basic)\s+\S+$`)
+
 	placeholderRe = regexp.MustCompile(`(?i)^(change(_?me)?|todo|fixme|n/?a|placeholder|example|dummy|sample|test|your[-_].*)$`)
 
 	knownFormats = []formatRule{
@@ -64,10 +82,37 @@ func LooksLikeSecretName(identifier string) bool {
 	return secretNameRe.MatchString(identifier)
 }
 
+// NamesSecretHolder reports whether identifier names something that holds a secret (dbPassword),
+// as opposed to something that is merely about one (passwordField, TOKEN_URL).
+func NamesSecretHolder(identifier string) bool {
+	return LooksLikeSecretName(identifier) && !hasNotSecretEnding(identifier)
+}
+
 // IsSecretShaped reports whether identifier looks like a secret holding a
 // non-trivial, non-placeholder value (length >= 8).
 func IsSecretShaped(identifier, value string) bool {
-	return LooksLikeSecretName(identifier) && len(strings.TrimSpace(value)) >= minSecretValueLen && !IsPlaceholder(value)
+	v := strings.TrimSpace(value)
+	return NamesSecretHolder(identifier) && len(v) >= minSecretValueLen && !IsPlaceholder(v) && !notSecretValueRe.MatchString(v)
+}
+
+// IsHardcodedSecret is IsSecretShaped for literals in source code, where constants often hold the
+// name of a secret (ACCESS_TOKEN = "access_token") or a sentence about it instead of the secret.
+func IsHardcodedSecret(identifier, value string) bool {
+	if !IsSecretShaped(identifier, value) {
+		return false
+	}
+	v := strings.TrimSpace(value)
+	if strings.ContainsAny(v, " \t\r\n") {
+		return authSchemeRe.MatchString(v)
+	}
+	if wordyIdentifierRe.MatchString(v) && LooksLikeSecretName(v) {
+		return false
+	}
+	return !strings.Contains(normalizeName(identifier), normalizeName(v))
+}
+
+func normalizeName(s string) string {
+	return strings.NewReplacer("-", "", "_", "", ".", "").Replace(strings.ToLower(s))
 }
 
 // IsPlaceholder reports whether rawValue is blank, stars, template syntax, or a known placeholder word.
@@ -97,14 +142,15 @@ func IsPlaceholder(rawValue string) bool {
 	return false
 }
 
-// Redact replaces all known credential formats (and optional extra regex patterns)
-// with <redacted:<kind>> for safe handoff/transcript emission.
+// Redact replaces all known credential formats, values assigned to secret-looking names
+// (and optional extra regex patterns) with <redacted:<kind>> for safe handoff/transcript emission.
 func Redact(text string, extra []*regexp.Regexp) string {
-	out := text
+	out := privateKeyBlockRe.ReplaceAllString(text, "<redacted:private-key>")
 	for _, rule := range knownFormats {
 		tag := "<redacted:" + strings.ReplaceAll(strings.ToLower(rule.kind), " ", "-") + ">"
 		out = rule.re.ReplaceAllString(out, tag)
 	}
+	out = redactAssignments(out)
 	for _, re := range extra {
 		if re != nil {
 			out = re.ReplaceAllString(out, "<redacted:custom>")

@@ -166,6 +166,9 @@ func (gf *goFile) checkSecurity() []model.Finding {
 	ast.Inspect(gf.file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncDecl:
+			if node.Body == nil {
+				return true // declared in Go, implemented in assembly or via go:linkname
+			}
 			dynVars := collectGoDynamicStrings(node.Body)
 			ast.Inspect(node.Body, func(sub ast.Node) bool {
 				call, ok := sub.(*ast.CallExpr)
@@ -322,7 +325,7 @@ func (gf *goFile) sec008HardcodedSecrets() []model.Finding {
 				"Load the secret from an environment variable or secret manager and rotate it if committed."))
 			return
 		}
-		if varName != "" && secrets.IsSecretShaped(varName, val) {
+		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
 			reportedLines[line] = true
 			out = append(out, gf.makeFinding("AOG-SEC-008", "Hard-coded secret",
 				model.CategorySecret, sev, reportNode,

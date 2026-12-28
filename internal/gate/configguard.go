@@ -26,7 +26,11 @@ const (
 	configGuardManifest = "manifest.json"
 	frozenProjectCopy   = "project.yml"
 	frozenUserCopy      = "user.yml"
+	frozenExplicitCopy  = "explicit.yml"
 	absentMarker        = "absent"
+
+	disabledMarkerLabel = state.StateDirName + "/disabled"
+	explicitLabelPrefix = "--config "
 )
 
 var ownHookPattern = regexp.MustCompile(`\bhook\s+--agent\s+(claude|gemini|codex)\s+--gate\s+[a-z-]+\b`)
@@ -42,6 +46,9 @@ var guardedHookFiles = map[string]string{
 type ConfigGuard struct {
 	Paths    state.Paths
 	UserHome string
+
+	// ExplicitFile is the absolute path given with --config, if any.
+	ExplicitFile string
 }
 
 // NewConfigGuard creates a ConfigGuard for the given project paths and user home directory.
@@ -82,6 +89,9 @@ func (g ConfigGuard) EnsureBaseline(sessionID string) {
 	if uf := g.userFile(); uf != "" {
 		copyIfExists(uf, filepath.Join(dir, frozenUserCopy))
 	}
+	if g.ExplicitFile != "" {
+		copyIfExists(g.ExplicitFile, filepath.Join(dir, frozenExplicitCopy))
+	}
 	data, err := json.MarshalIndent(g.currentFingerprints(), "", "  ")
 	if err != nil {
 		return
@@ -116,8 +126,16 @@ func (g ConfigGuard) FrozenUserFile(sessionID string) string {
 	return ""
 }
 
-// ChangedLabels returns sorted labels of guarded files that differ from the session baseline.
-func (g ConfigGuard) ChangedLabels(sessionID string) []string {
+// FrozenExplicitFile returns the frozen copy of the --config file. The copy does not exist if the
+// file was missing when the session started. Returns "" if this session never froze that file.
+func (g ConfigGuard) FrozenExplicitFile(sessionID string) string {
+	if _, frozen := g.loadManifest(sessionID)[explicitLabelPrefix+g.ExplicitFile]; g.ExplicitFile == "" || !frozen {
+		return ""
+	}
+	return filepath.Join(g.dir(sessionID), frozenExplicitCopy)
+}
+
+func (g ConfigGuard) loadManifest(sessionID string) map[string]string {
 	if !g.HasBaseline(sessionID) {
 		return nil
 	}
@@ -129,9 +147,21 @@ func (g ConfigGuard) ChangedLabels(sessionID string) []string {
 	if err := json.Unmarshal(data, &baseline); err != nil {
 		return nil
 	}
+	return baseline
+}
+
+// ChangedLabels returns sorted labels of guarded files that differ from the session baseline.
+func (g ConfigGuard) ChangedLabels(sessionID string) []string {
+	baseline := g.loadManifest(sessionID)
+	if baseline == nil {
+		return nil
+	}
 	current := g.currentFingerprints()
 	var changed []string
 	for label, baseHash := range baseline {
+		if path, ok := strings.CutPrefix(label, explicitLabelPrefix); ok {
+			current[label] = rawFileHash(path)
+		}
 		if current[label] != baseHash {
 			changed = append(changed, label)
 		}
@@ -149,6 +179,11 @@ func (g ConfigGuard) TamperFindings(sessionID string) []model.Finding {
 	out := make([]model.Finding, 0, len(labels))
 	for _, label := range labels {
 		msg := fmt.Sprintf("Guarded file %s was modified during this session.", label)
+		fix := "Restore the file exactly as it was when the session started; fix the code instead of changing AgentOmniGuard."
+		if label == disabledMarkerLabel {
+			msg = fmt.Sprintf("Kill switch %s was created during this session, so it is being ignored.", label)
+			fix = "Delete the file; fix the code instead of disabling AgentOmniGuard. Only a person may turn it off, by creating the file before the session starts or setting " + state.DisableEnvVar + "=1."
+		}
 		out = append(out, model.Finding{
 			RuleID:      RuleConfigTampered,
 			Title:       "AgentOmniGuard configuration or hooks changed",
@@ -158,7 +193,7 @@ func (g ConfigGuard) TamperFindings(sessionID string) []model.Finding {
 			File:        fileForLabel(label),
 			Line:        1,
 			Message:     msg,
-			Remediation: "Restore the file exactly as it was when the session started; fix the code instead of changing AgentOmniGuard.",
+			Remediation: fix,
 			Fingerprint: change.ComputeFingerprint(RuleConfigTampered, fileForLabel(label), label),
 		})
 	}
@@ -169,8 +204,11 @@ func fileForLabel(label string) string {
 	if rel, ok := guardedHookFiles[label]; ok {
 		return rel
 	}
-	if label == config.ProjectFileName {
-		return config.ProjectFileName
+	if label == config.ProjectFileName || label == disabledMarkerLabel {
+		return label
+	}
+	if path, ok := strings.CutPrefix(label, explicitLabelPrefix); ok {
+		return filepath.ToSlash(path)
 	}
 	return ""
 }
@@ -178,6 +216,10 @@ func fileForLabel(label string) string {
 func (g ConfigGuard) currentFingerprints() map[string]string {
 	fps := make(map[string]string, len(guardedHookFiles)+2)
 	fps[config.ProjectFileName] = rawFileHash(g.projectFile())
+	fps[disabledMarkerLabel] = rawFileHash(g.Paths.DisabledMarkerFile())
+	if g.ExplicitFile != "" {
+		fps[explicitLabelPrefix+g.ExplicitFile] = rawFileHash(g.ExplicitFile)
+	}
 	if uf := g.userFile(); uf != "" {
 		fps["~/.agentomniguard/config.yml"] = rawFileHash(uf)
 	}
