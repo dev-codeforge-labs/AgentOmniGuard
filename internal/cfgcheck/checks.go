@@ -34,24 +34,11 @@ var (
 	reEnvFile        = regexp.MustCompile(`(?i)^\.env(?:\.([a-z0-9._-]+))?$`)
 	reConfigToml     = regexp.MustCompile(`(?i)^config(?:\.([a-z0-9._-]+))?\.toml$`)
 
-	notSecretEndings = map[string]bool{
-		"uri": true, "url": true, "endpoint": true, "header": true, "headername": true,
-		"name": true, "type": true, "validity": true, "validityseconds": true,
-		"validityinseconds": true, "expiration": true, "expiry": true, "ttl": true,
-		"timeout": true, "enabled": true, "path": true, "location": true, "file": true,
-		"algorithm": true, "length": true, "size": true, "prefix": true, "issuer": true,
-		"storetype": true, "mode": true, "format": true, "parameter": true, "param": true,
-		"cookie": true, "attribute": true, "strategy": true, "provider": true,
-		"policy": true, "store": true,
-	}
-
 	devProfiles = map[string]bool{
 		"dev": true, "development": true, "local": true, "test": true, "tests": true,
 		"h2": true, "docker": true, "ci": true, "it": true, "e2e": true,
 		"demo": true, "sample": true, "samples": true, "example": true, "examples": true,
 	}
-
-	notSecretValueRe = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*://.*|classpath:.*|file:.*|[./~].*|-?\d+(?:\.\d+)?[a-z]{0,2}|true|false|on|off|yes|no|none|null)$`)
 
 	// Hard-coded hosts in source code literals (AOG-CFG-003).
 	reHardcodedHost = regexp.MustCompile(`(?i)["'` + "`" + `]((?:https?|ws|wss|grpc|jdbc:[a-z0-9:]+)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?[^"'` + "`" + `\s]*)["'` + "`" + `]`)
@@ -267,26 +254,12 @@ func CheckConfigSecrets(relPath, content string) []model.Finding {
 			out = append(out, configSecretFinding(relPath, entry, msg))
 			continue
 		}
-		if isSecretKey(entry.Leaf) && secrets.IsSecretShaped(entry.Leaf, val) &&
-			!notSecretValueRe.MatchString(val) && !strings.Contains(val, " ") {
+		if secrets.IsSecretShaped(entry.Leaf, val) && !strings.Contains(val, " ") {
 			msg := fmt.Sprintf("'%s' holds a literal value that looks like a secret.", entry.Key)
 			out = append(out, configSecretFinding(relPath, entry, msg))
 		}
 	}
 	return out
-}
-
-func isSecretKey(leaf string) bool {
-	if !secrets.LooksLikeSecretName(leaf) {
-		return false
-	}
-	norm := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(leaf))
-	for ending := range notSecretEndings {
-		if strings.HasSuffix(norm, ending) {
-			return false
-		}
-	}
-	return true
 }
 
 func isDevProfile(profile string) bool {

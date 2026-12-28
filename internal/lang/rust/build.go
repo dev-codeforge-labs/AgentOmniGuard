@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -62,7 +63,8 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	}
 
 	args := append([]string{}, tool.Command...)
-	args = append(args, "check", "--tests", "--message-format=json")
+	// Without --workspace, cargo only checks the root package when the root manifest has one.
+	args = append(args, "check", "--workspace", "--tests", "--message-format=json")
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
 		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("cargo check failed to start: %v", err)}}, nil
@@ -92,7 +94,35 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "cargo-check-failed"),
 		})
 	}
-	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
+	return lang.BuildOutcome{CompileOK: false, Findings: relocateToWorkspace(findings, stack)}, nil
+}
+
+// relocateToWorkspace fixes the path of findings in other crates of the workspace. Cargo prints
+// paths relative to the workspace root, which lies above the stack when the stack is one member.
+func relocateToWorkspace(findings []model.Finding, stack project.Stack) []model.Finding {
+	if stack.RelRoot == "" || stack.RelRoot == "." {
+		return findings
+	}
+	for i, f := range findings {
+		file, ok := strings.CutPrefix(f.File, stack.RelRoot+"/")
+		if !ok || isFile(filepath.Join(stack.AbsRoot, filepath.FromSlash(file))) {
+			continue
+		}
+		abs, rel := stack.AbsRoot, stack.RelRoot
+		for rel != "." {
+			abs, rel = filepath.Dir(abs), path.Dir(rel)
+			if isFile(filepath.Join(abs, filepath.FromSlash(file))) {
+				findings[i].File = path.Join(rel, file)
+				break
+			}
+		}
+	}
+	return findings
+}
+
+func isFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
 }
 
 // RunAffectedTests runs `cargo test` filtered to affected module/integration test targets.
@@ -110,7 +140,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		maxFilters = 20
 	}
 	args := append([]string{}, tool.Command...)
-	args = append(args, "test")
+	args = append(args, "test", "--workspace")
 
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		filters := SelectAffectedRustTestFilters(stack, changedFiles, maxFilters)
@@ -151,7 +181,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 			Fingerprint: change.ComputeFingerprint("AOG-TEST-001", file, "cargo-test-failed"),
 		})
 	}
-	return lang.TestOutcome{Findings: findings}, nil
+	return lang.TestOutcome{Findings: relocateToWorkspace(findings, stack)}, nil
 }
 
 // SelectAffectedRustTestFilters derives Rust module/test filter names from modified .rs files.

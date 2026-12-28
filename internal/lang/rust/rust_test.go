@@ -3,6 +3,7 @@ package rust
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +11,8 @@ import (
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
 )
 
 func hasRule(findings []model.Finding, id string) bool {
@@ -360,5 +363,40 @@ version = "0.10.55"
 	}
 	if !hasRule(df, deps.RuleDepAdded) || !hasRule(df, deps.RuleDepVuln) {
 		t.Errorf("expected AOG-DEP-001 and AOG-DEP-002, got %+v", df)
+	}
+}
+
+func TestCargoChecksEveryWorkspaceMember(t *testing.T) {
+	if _, err := exec.LookPath("cargo"); err != nil {
+		t.Skip("cargo not available on PATH")
+	}
+	root := t.TempDir()
+	for rel, content := range map[string]string{
+		"Cargo.toml":          "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"crates/*\"]\n",
+		"src/lib.rs":          "",
+		"crates/m/Cargo.toml": "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"crates/m/src/lib.rs": "pub fn a() -> i32 { undefined_name }\n",
+		"crates/n/Cargo.toml": "[package]\nname = \"n\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"crates/n/src/lib.rs": "",
+	} {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, st := range []project.Stack{
+		{Kind: project.StackRust, AbsRoot: root},
+		{Kind: project.StackRust, AbsRoot: filepath.Join(root, "crates", "n"), RelRoot: "crates/n"},
+	} {
+		out, err := NewBuildRunner(proc.NewRunner()).Compile(context.Background(), st, nil)
+		if err != nil || out.CompileOK || len(out.Findings) == 0 {
+			t.Fatalf("stack %q: the error in member m was missed: %+v (%v)", st.RelRoot, out, err)
+		}
+		if got := out.Findings[0].File; got != "crates/m/src/lib.rs" {
+			t.Errorf("stack %q: file = %q, want crates/m/src/lib.rs", st.RelRoot, got)
+		}
 	}
 }

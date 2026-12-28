@@ -515,7 +515,7 @@ func (pf *pyFile) sec008HardcodedSecrets() []model.Finding {
 					if dot := strings.LastIndexByte(varName, '.'); dot >= 0 {
 						varName = varName[dot+1:]
 					}
-					if secrets.IsSecretShaped(varName, val) {
+					if secrets.IsHardcodedSecret(varName, val) {
 						reported[sl] = true
 						out = append(out, pf.makeFinding("AOG-SEC-008", "Hard-coded secret",
 							model.CategorySecret, sev, lit,

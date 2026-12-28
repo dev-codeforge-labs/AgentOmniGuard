@@ -429,7 +429,7 @@ func (tf *tsFile) sec008HardcodedSecrets() []model.Finding {
 				}
 			}
 		}
-		if varName != "" && secrets.IsSecretShaped(varName, val) {
+		if varName != "" && secrets.IsHardcodedSecret(varName, val) {
 			reported[sl] = true
 			out = append(out, tf.makeFinding("AOG-SEC-008", "Hard-coded secret",
 				model.CategorySecret, sev, lit,

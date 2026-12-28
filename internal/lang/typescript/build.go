@@ -75,7 +75,8 @@ func locateNodeBin(stackAbsRoot, name string, env map[string]string, isWindows b
 	return nil, false
 }
 
-// Compile runs `tsc --noEmit --pretty false` when tsconfig.json is present.
+// Compile runs `tsc --noEmit --pretty false` when tsconfig.json is present, and again for each
+// project it references: plain tsc ignores "references", so a Vite-style root checks nothing.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []string) (lang.BuildOutcome, error) {
 	// Skip when an Angular workspace uses `ng build` via the Angular runner.
 	if stack.HasFramework("angular") {
@@ -106,11 +107,33 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 	if res.TimedOut {
 		return lang.BuildOutcome{CompileOK: false, Notes: []string{"tsc --noEmit timed out."}}, nil
 	}
-	if res.ExitCode == 0 {
-		return lang.BuildOutcome{CompileOK: true}, nil
+	output, failed := res.Output, res.ExitCode != 0
+	configs, notes := referencedProjects(stack.AbsRoot)
+	for _, cfg := range configs {
+		args := append([]string{}, tscCmd...)
+		args = append(args, "-p", cfg, "--noEmit", "--pretty", "false")
+		if info, err := os.Stat(filepath.Join(stack.AbsRoot, "node_modules")); err == nil && info.IsDir() {
+			// Referenced projects are incremental: keep our build info apart from the project's own.
+			args = append(args, "--incremental", "--tsBuildInfoFile", buildInfoFile(cfg))
+		}
+		res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("tsc -p %s failed to start: %v", cfg, err))
+			continue
+		}
+		if res.TimedOut {
+			return lang.BuildOutcome{CompileOK: false, Notes: append(notes, "tsc -p "+cfg+" timed out.")}, nil
+		}
+		if res.ExitCode != 0 {
+			failed = true
+			output += "\n" + res.Output
+		}
+	}
+	if !failed {
+		return lang.BuildOutcome{CompileOK: true, Notes: notes}, nil
 	}
 
-	findings := ParseTscOutput(res.Output, stack.AbsRoot, stack.RelRoot)
+	findings := ParseTscOutput(output, stack.AbsRoot, stack.RelRoot)
 	if len(findings) == 0 {
 		file := relOrDefault(stack.RelRoot, "tsconfig.json")
 		findings = append(findings, model.Finding{
@@ -121,12 +144,12 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 			Engine:      "tsc",
 			Language:    "typescript",
 			File:        file,
-			Message:     summarizeTSFailure(res.Output),
+			Message:     summarizeTSFailure(output),
 			Remediation: "Fix the TypeScript compiler error reported by tsc.",
 			Fingerprint: change.ComputeFingerprint("AOG-COMP-001", file, "tsc-failed"),
 		})
 	}
-	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
+	return lang.BuildOutcome{CompileOK: false, Findings: findings, Notes: notes}, nil
 }
 
 // RunAffectedTests executes Vitest or Jest in JSON mode on affected test files.

@@ -87,9 +87,17 @@ func (p Paths) ensureSelfIgnore() error {
 // reading or writing anything (either AGENTOMNIGUARD_DISABLED=1 or the
 // .agentomniguard/disabled marker file exists).
 func (p Paths) IsDisabled(env map[string]string) bool {
-	if env[DisableEnvVar] == "1" {
-		return true
-	}
+	return DisabledByEnv(env) || p.HasDisabledMarker()
+}
+
+// DisabledByEnv reports whether AGENTOMNIGUARD_DISABLED=1 is set. An agent cannot set it for its own hooks.
+func DisabledByEnv(env map[string]string) bool {
+	return env[DisableEnvVar] == "1"
+}
+
+// HasDisabledMarker reports whether .agentomniguard/disabled exists. An agent can create that file, so
+// hooks only honor it when it was there before the session started (see gate.ConfigGuard).
+func (p Paths) HasDisabledMarker() bool {
 	_, err := os.Stat(p.DisabledMarkerFile())
 	return err == nil
 }

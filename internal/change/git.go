@@ -60,8 +60,9 @@ func (g ProcessGitClient) IsRepo(ctx context.Context) (bool, error) {
 }
 
 func (g ProcessGitClient) ShowHEAD(ctx context.Context, relPath string) (string, bool, error) {
+	// "HEAD:./path" is resolved against g.Dir; plain "HEAD:path" would be repository-root-relative.
 	p := slashPath(relPath)
-	res, err := g.runGit(ctx, "show", "HEAD:"+p)
+	res, err := g.runGit(ctx, "show", "HEAD:./"+p)
 	if err != nil {
 		return "", false, err
 	}
@@ -80,9 +81,31 @@ func (g ProcessGitClient) IsTracked(ctx context.Context, relPath string) (bool, 
 	return res.ExitCode == 0, nil
 }
 
-// DirtyFiles returns project-relative paths of all modified, staged, or untracked files.
+// repoPrefix returns g.Dir relative to the repository root ("" at the root, otherwise ending in "/").
+func (g ProcessGitClient) repoPrefix(ctx context.Context) (string, error) {
+	res, err := g.runGit(ctx, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", errors.New("git rev-parse failed: " + strings.TrimSpace(res.Output))
+	}
+	// Output merges stderr, so skip any warning line: the prefix always ends in "/".
+	for _, line := range strings.Split(res.Output, "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.HasSuffix(line, "/") {
+			return line, nil
+		}
+	}
+	return "", nil
+}
+
+// DirtyFiles returns project-relative paths of all modified, staged, or untracked files under g.Dir.
 func (g ProcessGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
-	res, err := g.runGit(ctx, "status", "--porcelain", "-uall")
+	prefix, err := g.repoPrefix(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := g.runGit(ctx, "status", "--porcelain", "-uall", "--", ".")
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +124,11 @@ func (g ProcessGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 			pathPart = strings.TrimSpace(dst)
 		}
 		pathPart = strings.Trim(pathPart, `"`)
+		// Porcelain paths are always relative to the repository root, not to g.Dir.
+		pathPart, inProject := strings.CutPrefix(pathPart, prefix)
+		if !inProject {
+			continue
+		}
 		p := slashPath(pathPart)
 		if p != "" && !seen[p] {
 			seen[p] = true

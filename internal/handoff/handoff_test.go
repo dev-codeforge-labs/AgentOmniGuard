@@ -63,3 +63,47 @@ func TestBuildHandoffRedactsSecretsAndPicksUpSolutionOnce(t *testing.T) {
 		t.Fatal("solution must be consumed only once")
 	}
 }
+
+func TestHandoffDoesNotLeakConfiguredPasswords(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	cfg := config.Default()
+	cfg.Handoff.MaxFileLines = 3
+
+	touched := map[string]string{}
+	for rel, content := range map[string]string{
+		".env":            "DB_PASSWORD=Sup3rS3cretPw99\r\nPORT=8080\r\n",
+		"application.yml": "spring:\n  datasource:\n    password: hunter\n    username: app\n",
+		"key.txt":         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\nkqhkiG9w0BAQEF\nAASCBKcwggSjAg\n-----END PRIVATE KEY-----\n",
+	} {
+		abs := filepath.Join(root, rel)
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		touched[rel] = abs
+	}
+	transcript := filepath.Join(root, "transcript.jsonl")
+	_ = os.WriteFile(transcript, []byte(`{"role":"assistant","content":"I exported DB_PASSWORD=Sup3rS3cretPw99 and retried"}`+"\n"), 0o644)
+
+	if _, err := BuildAndWrite(Request{
+		Paths: paths, Config: &cfg, SessionID: "s", Gate: model.GateEndOfTurn, TouchedFiles: touched, TranscriptPath: transcript,
+		Blocking: []model.Finding{{RuleID: "X", Title: "t", File: ".env", Message: `password: "hunter"`}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "AI_HANDOFF_CONTEXT.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"Sup3rS3cretPw99", "hunter", "MIIEvQ", "kqhkiG9w"} {
+		if strings.Contains(string(data), secret) {
+			t.Errorf("%q leaked into the handoff:\n%s", secret, data)
+		}
+	}
+	for _, kept := range []string{"DB_PASSWORD=", "PORT=8080", "### Diagnosis"} {
+		if !strings.Contains(string(data), kept) {
+			t.Errorf("handoff lost %q:\n%s", kept, data)
+		}
+	}
+}

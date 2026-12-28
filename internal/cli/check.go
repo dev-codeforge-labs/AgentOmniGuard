@@ -76,6 +76,8 @@ func runCheck(global GlobalOptions, args []string, ioStreams IO) int {
 			Git:      gitClient,
 			Registry: lang.Default(),
 			Env:      ioStreams.Env,
+
+			AllUncommitted: true,
 		}
 		result = eot.Run(ctx, model.HookEvent{
 			Agent:     model.AgentManual,

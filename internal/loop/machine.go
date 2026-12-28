@@ -263,7 +263,7 @@ func episodeAllBlocked(ep Episode, earlier []RunRecord, current RunRecord) []Run
 }
 
 func detectStagnation(postEscWin, allEpRuns []RunRecord, run RunRecord, s Settings) string {
-	if isRepeat(postEscWin, s.RepeatThreshold) {
+	if isRepeat(postEscWin, s.RepeatThreshold) || isNoOpRetry(allEpRuns) {
 		return DetectorRepeat
 	}
 	if isOscillation(allEpRuns, s.OscillationWindow) {
@@ -299,7 +299,18 @@ func isRepeat(win []RunRecord, threshold int) bool {
 	return true
 }
 
-// oscillation: a file in the current run matches a hash seen in an earlier run within oscillationWindow.
+// no-op retry: the current run has the same file contents and the same findings as the previous one.
+func isNoOpRetry(win []RunRecord) bool {
+	if len(win) < 2 {
+		return false
+	}
+	prev, cur := win[len(win)-2], win[len(win)-1]
+	return len(cur.FileHashes) > 0 && cur.BlockingSignature != "" &&
+		prev.BlockingSignature == cur.BlockingSignature && sameFileHashes(prev.FileHashes, cur.FileHashes)
+}
+
+// oscillation (A -> B -> A): the current run returns a file to content seen within oscillationWindow
+// after it had held different content. A file that simply stays unchanged is not oscillating.
 func isOscillation(win []RunRecord, windowSize int) bool {
 	if windowSize <= 1 || len(win) < 2 {
 		return false
@@ -313,10 +324,20 @@ func isOscillation(win []RunRecord, windowSize int) bool {
 		if curHash == "" {
 			continue
 		}
-		for i := start; i < len(win)-1; i++ {
-			if prevHash, ok := win[i].FileHashes[path]; ok && prevHash == curHash {
+		leftSince := false // walking back: the file held other content right before this run
+		for i := len(win) - 2; i >= start; i-- {
+			prevHash, ok := win[i].FileHashes[path]
+			if !ok {
+				continue
+			}
+			if prevHash != curHash {
+				leftSince = true
+				continue
+			}
+			if leftSince {
 				return true
 			}
+			break // unchanged since the previous run that touched it
 		}
 	}
 	return false

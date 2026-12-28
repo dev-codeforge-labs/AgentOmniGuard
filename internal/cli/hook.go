@@ -62,15 +62,11 @@ func runHook(global GlobalOptions, args []string, ioStreams IO) int {
 			userDir = abs
 		}
 
-		explicitRoot := resolveExplicitRoot(global.ProjectDir, ioStreams.Env)
-		earlyRoot := userDir
-		if explicitRoot != "" {
-			earlyRoot = explicitRoot
-		}
-		if state.NewPaths(earlyRoot).IsDisabled(ioStreams.Env) {
+		if state.DisabledByEnv(ioStreams.Env) {
 			return ExitOK
 		}
 
+		explicitRoot := resolveExplicitRoot(global.ProjectDir, ioStreams.Env)
 		resp := handleHook(global, agentFlag, gateFlag, explicitRoot, userDir, ioStreams)
 		if resp.Stdout != "" {
 			_, _ = io.WriteString(ioStreams.Stdout, resp.Stdout)
@@ -96,7 +92,16 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		root = payloadCwd(payload, userDir)
 	}
 	paths := state.NewPaths(root)
-	if paths.IsDisabled(ioStreams.Env) {
+	userHome, _ := os.UserHomeDir()
+	cfgGuard := gate.NewConfigGuard(paths, userHome)
+	if global.ConfigPath != "" {
+		if abs, err := filepath.Abs(global.ConfigPath); err == nil {
+			cfgGuard.ExplicitFile = abs
+		}
+	}
+	// A marker created after the session was first seen is the agent's doing: keep checking and
+	// let ConfigGuard report it.
+	if paths.HasDisabledMarker() && !cfgGuard.HasBaseline(adapter.SessionID(payload)) {
 		return adapter.SilentResponse()
 	}
 
@@ -140,19 +145,19 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 			return agentAdapter.RenderInternalError()
 		}
 
-		userHome, _ := os.UserHomeDir()
-		cfgGuard := gate.NewConfigGuard(paths, userHome)
 		cfgGuard.EnsureBaseline(event.SessionID)
 
 		cfg := config.Default()
 		if event.Gate != model.GatePreEdit && event.Gate != model.GateTurnStart {
 			src := config.DefaultSources(root, userHome, ioStreams.Env)
-			if global.ConfigPath != "" {
-				src.Explicit = global.ConfigPath
-			} else if cfgGuard.HasBaseline(event.SessionID) {
+			src.Explicit = global.ConfigPath
+			if cfgGuard.HasBaseline(event.SessionID) {
 				// Always read from the frozen session copies so mid-session agent edits cannot disable rules.
 				src.ProjectFile = cfgGuard.FrozenProjectFile(event.SessionID)
 				src.UserFile = cfgGuard.FrozenUserFile(event.SessionID)
+				if frozen := cfgGuard.FrozenExplicitFile(event.SessionID); frozen != "" {
+					src.Explicit = frozen
+				}
 			}
 			loaded, cfgErr := config.Load(src)
 			if cfgErr != nil {
@@ -200,6 +205,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 				LoopHook:    loopGuard.Hook(),
 			}
 			result := pg.Run(bgCtx, event)
+			logNotes(logger.Logger, result)
 			feedback := report.RenderAgent(result, cfg.Report)
 			return agentAdapter.Render(event.Gate, feedback)
 
@@ -215,6 +221,7 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 				Env:         ioStreams.Env,
 			}
 			result := eot.Run(bgCtx, event)
+			logNotes(logger.Logger, result)
 			feedback := report.RenderAgent(result, cfg.Report)
 			return agentAdapter.Render(event.Gate, feedback)
 
@@ -229,6 +236,13 @@ func handleHook(global GlobalOptions, agentFlag, gateFlag, explicitRoot, userDir
 		}
 		return adapter.SilentResponse()
 	})
+}
+
+// logNotes keeps a trace of skipped checks, which the agent-facing report does not show.
+func logNotes(logger *slog.Logger, result model.GateResult) {
+	for _, note := range result.Notes {
+		logger.Warn("gate note", "gate", result.Gate, "note", note)
+	}
 }
 
 func resolveExplicitRoot(flagDir string, env map[string]string) string {

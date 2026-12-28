@@ -26,6 +26,10 @@ type EndOfTurnState struct {
 	PendingFiles      []string          `json:"pendingFiles,omitempty"`
 	ConsecutiveBlocks int               `json:"consecutiveBlocks"`
 	LastBlockingCount int               `json:"lastBlockingCount"`
+
+	// TurnOpen is true from TURN_START until an END_OF_TURN run lets the turn finish. If it is
+	// still true at the next TURN_START, the previous turn was interrupted and never verified.
+	TurnOpen bool `json:"turnOpen,omitempty"`
 }
 
 // StateStore reads and writes EndOfTurnState under .agentomniguard/state/<session>/end-of-turn.json.
@@ -122,12 +126,22 @@ func (tb TurnBaseline) Record(ctx context.Context, sessionID string) {
 		_ = tb.Store.SaveIfAbsent(sessionID, EndOfTurnState{
 			Version:     1,
 			KnownHashes: current,
+			TurnOpen:    true,
 		})
 		return
 	}
-	for k, v := range current {
-		prev.KnownHashes[k] = v
+	// After an interrupted turn, files the agent edited stay unknown so the next END_OF_TURN
+	// still verifies them. Anything else changed meanwhile is taken as the user's own work.
+	var unverified map[string]change.LedgerEntry
+	if prev.TurnOpen {
+		unverified = change.NewTracker(tb.Paths, nil).LoadLedger(sessionID).Files
 	}
+	for k, v := range current {
+		if _, byAgent := unverified[k]; !byAgent {
+			prev.KnownHashes[k] = v
+		}
+	}
+	prev.TurnOpen = true
 	_ = tb.Store.Save(sessionID, prev)
 }
 

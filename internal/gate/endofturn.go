@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
@@ -29,6 +30,10 @@ type EndOfTurnGate struct {
 	LoopHook    LoopHook
 	Env         map[string]string
 	Now         func() time.Time
+
+	// AllUncommitted judges every uncommitted change against HEAD and neither reads nor
+	// writes session state. Manual runs (check --full) have no session to compare with.
+	AllUncommitted bool
 }
 
 // Run evaluates everything changed in the current turn across all affected stacks.
@@ -43,8 +48,13 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 	}
 
 	// 1. Compute the turn's changed set: ledger U git dirty files + pending files from prior block.
-	ledger := g.Tracker.LoadLedger(event.SessionID)
-	prevState, hasPrev := store.Load(event.SessionID)
+	var ledger change.Ledger
+	var prevState EndOfTurnState
+	hasPrev := false
+	if !g.AllUncommitted {
+		ledger = g.Tracker.LoadLedger(event.SessionID)
+		prevState, hasPrev = store.Load(event.SessionID)
+	}
 
 	candidates := make(map[string]string) // rel -> abs
 	for rel := range ledger.Files {
@@ -74,7 +84,9 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 
 	changedSet := make(map[string]bool)
 	for rel := range candidates {
-		if hasPrev {
+		if g.AllUncommitted {
+			changedSet[rel] = true
+		} else if hasPrev {
 			if prevState.KnownHashes[rel] != hashes[rel] {
 				changedSet[rel] = true
 			}
@@ -95,11 +107,13 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 
 	// Fast path: nothing relevant changed and no tampering.
 	if len(changedSet) == 0 && len(tamperFindings) == 0 {
-		_ = store.Save(event.SessionID, EndOfTurnState{
-			Version:     1,
-			LastRun:     g.now(),
-			KnownHashes: hashes,
-		})
+		if !g.AllUncommitted {
+			_ = store.Save(event.SessionID, EndOfTurnState{
+				Version:     1,
+				LastRun:     g.now(),
+				KnownHashes: hashes,
+			})
+		}
 		return g.finalize(event, nil, nil, notes, nil, start)
 	}
 
@@ -150,15 +164,7 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 			continue
 		}
 		if g.Config == nil || g.Config.Tests.Scope != "none" {
-			opts := lang.TestOptions{Scope: "affected", MaxClasses: 50}
-			if g.Config != nil {
-				opts = lang.TestOptions{
-					Scope:              g.Config.Tests.Scope,
-					MaxClasses:         g.Config.Tests.MaxClasses,
-					IncludeIntegration: g.Config.Tests.IncludeIntegration,
-				}
-			}
-			testOut, err := runner.RunAffectedTests(runCtx, st, stackFiles, opts)
+			testOut, err := runner.RunAffectedTests(runCtx, st, stackFiles, g.testOptions())
 			notes = append(notes, testOut.Notes...)
 			if err != nil {
 				notes = append(notes, "Test runner ("+string(st.Kind)+") failed: "+err.Error())
@@ -166,6 +172,11 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 				allFindings = append(allFindings, testOut.Findings...)
 			}
 		}
+	}
+
+	// 2b. Tests that already failed before the session must not be blamed on it.
+	if g.Config == nil || !strings.EqualFold(g.Config.Tests.UnrelatedFailures, "block") {
+		notes = append(notes, g.markPreExistingFailures(runCtx, event.SessionID, reg, affectedStacks, changedRel, allFindings)...)
 	}
 
 	// 3. Acquire baselines for every changed file (including shell-edited files not yet in ledger).
@@ -220,6 +231,10 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 
 	res := g.finalize(event, allFindings, newSups, notes, touched, start)
 
+	if g.AllUncommitted {
+		return res
+	}
+
 	// Persist updated EndOfTurnState.
 	var pending []string
 	consecutive := 0
@@ -238,13 +253,16 @@ func (g *EndOfTurnGate) Run(ctx context.Context, event model.HookEvent) model.Ga
 		PendingFiles:      pending,
 		ConsecutiveBlocks: consecutive,
 		LastBlockingCount: len(res.Blocking),
+		TurnOpen:          res.Verdict == model.VerdictBlock, // the agent keeps working after a BLOCK
 	})
 	return res
 }
 
 func (g *EndOfTurnGate) resolveBaseline(ctx context.Context, sessionID, rel string) (string, bool) {
-	if base, ok := g.Tracker.ReadBaseline(sessionID, rel); ok {
-		return base.Text, base.Source != change.BaselineEmpty
+	if !g.AllUncommitted {
+		if base, ok := g.Tracker.ReadBaseline(sessionID, rel); ok {
+			return base.Text, base.Source != change.BaselineEmpty
+		}
 	}
 	if g.Git != nil {
 		if headText, found, err := g.Git.ShowHEAD(ctx, rel); err == nil && found {
