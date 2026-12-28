@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,11 +68,14 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 	if len(pkgs) == 0 {
 		pkgs = []string{"./..."}
 	}
-	args := append([]string{}, tool.Command...)
-	args = append(args, "vet")
-	args = append(args, pkgs...)
-
-	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	var res proc.Result
+	var err error
+	if present := presentPackages(stack, pkgs); len(present) > 0 {
+		args := append([]string{}, tool.Command...)
+		args = append(args, "vet")
+		args = append(args, present...)
+		res, err = b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	}
 	if err != nil {
 		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("go vet invocation failed: %v", err)}}, nil
 	}
@@ -153,7 +157,10 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 			if err != nil {
 				notes = append(notes, fmt.Sprintf("Tests of packages that import the edited ones were not run: %v", err))
 			}
-			pkgs = append(pkgs, deps.direct...) // edited packages first, so the cap drops importers
+			pkgs = append(presentPackages(stack, pkgs), deps.direct...) // edited packages first, so the cap drops importers
+			if len(pkgs) == 0 {
+				return lang.TestOutcome{Notes: append(notes, "The edited Go packages no longer exist; no tests to run.")}, nil
+			}
 			if len(pkgs) > maxPkgs {
 				notes = append(notes, fmt.Sprintf("Only %d of the %d affected Go packages were tested (tests.maxClasses).", maxPkgs, len(pkgs)))
 				pkgs = pkgs[:maxPkgs]
@@ -227,6 +234,23 @@ func affectedGoPackages(stack project.Stack, changedFiles []string, maxPkgs int)
 	sort.Strings(out)
 	if len(out) > maxPkgs {
 		out = out[:maxPkgs]
+	}
+	return out
+}
+
+// presentPackages leaves out the packages that were deleted or moved away: naming one is an error for
+// the go command. Whoever still imports them is found by findDependents.
+func presentPackages(stack project.Stack, pkgs []string) []string {
+	var out []string
+	for _, p := range pkgs {
+		if p == "./..." {
+			out = append(out, p)
+			continue
+		}
+		entries, _ := os.ReadDir(filepath.Join(stack.AbsRoot, filepath.FromSlash(p)))
+		if slices.ContainsFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() && filepath.Ext(e.Name()) == ".go" }) {
+			out = append(out, p)
+		}
 	}
 	return out
 }

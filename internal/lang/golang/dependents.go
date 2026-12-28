@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ type goListPackage struct {
 	Deps         []string
 	TestImports  []string
 	XTestImports []string
+	Module       *struct{ Path, Dir string }
 }
 
 // dependentPackages holds the packages of the module that an edit can break without touching them.
@@ -30,7 +32,7 @@ type dependentPackages struct {
 // findDependents asks `go list` which packages of the module use the edited ones ("./dir" patterns).
 func (b *BuildRunner) findDependents(ctx context.Context, tool []string, stack project.Stack, edited []string) (dependentPackages, error) {
 	args := append([]string{}, tool...)
-	args = append(args, "list", "-e", "-json=ImportPath,Dir,Imports,Deps,TestImports,XTestImports", "./...")
+	args = append(args, "list", "-e", "-json=ImportPath,Dir,Imports,Deps,TestImports,XTestImports,Module", "./...")
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot, MaxOutputBytes: 64 * 1024 * 1024})
 	if err != nil {
 		return dependentPackages{}, err
@@ -76,6 +78,14 @@ func selectDependents(pkgs []goListPackage, moduleDir string, edited []string) d
 	for _, p := range pkgs {
 		if isEdited[strings.ToLower(pattern(p))] {
 			editedImports[p.ImportPath] = true
+		}
+	}
+	// A package that no longer exists is not listed, but others may still import it.
+	if len(pkgs) > 0 && pkgs[0].Module != nil {
+		for _, e := range edited {
+			if rel, err := filepath.Rel(pkgs[0].Module.Dir, filepath.Join(moduleDir, filepath.FromSlash(e))); err == nil {
+				editedImports[path.Join(pkgs[0].Module.Path, filepath.ToSlash(rel))] = true
+			}
 		}
 	}
 	containsEdited := func(imports []string) bool {

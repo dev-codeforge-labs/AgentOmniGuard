@@ -2,8 +2,14 @@ package deps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 )
@@ -75,5 +81,77 @@ func TestCheckDiffAndCheckOSV(t *testing.T) {
 	osvFail, noteFail := CheckOSV(context.Background(), fakeOSVClient{err: errors.New("offline")}, "pom.xml", changed)
 	if len(osvFail) != 0 || noteFail == "" {
 		t.Fatalf("expected offline note and 0 findings, got findings=%+v note=%q", osvFail, noteFail)
+	}
+}
+
+// osvServer answers like api.osv.dev: querybatch gives only ids, and query gives the advisories.
+func osvServer(t *testing.T, advisories map[string]string, failDetails bool) *HTTPOsvClient {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/querybatch":
+			var req osvBatchReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			results := make([]string, len(req.Queries))
+			for i, q := range req.Queries {
+				results[i] = `{}`
+				if advisories[q.Package.Name] != "" {
+					results[i] = `{"vulns":[{"id":"ID-1","modified":"2026-09-10T03:50:42Z"}]}`
+				}
+			}
+			_, _ = io.WriteString(w, `{"results":[`+strings.Join(results, ",")+`]}`)
+		case "/v1/query":
+			if failDetails {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var q osvQuery
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			_, _ = io.WriteString(w, `{"vulns":[`+advisories[q.Package.Name]+`]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := NewOSVClient(5 * time.Second)
+	c.Endpoint = srv.URL + "/v1/querybatch"
+	return c
+}
+
+func TestOSVSeverityComesFromTheFullAdvisory(t *testing.T) {
+	advisories := map[string]string{
+		"log4j": `{"id":"GHSA-jfh8","summary":"Remote code injection","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:H"}]},
+			{"id":"GHSA-v4","summary":"Only CVSS 4","severity":[{"type":"CVSS_V4","score":"CVSS:4.0/AV:N"}],"database_specific":{"severity":"HIGH"}}`,
+		"xnet": `{"id":"GO-2023-1988","aliases":["CVE-2023-3978","GHSA-2wrh"],"summary":"Improper rendering"},
+			{"id":"GHSA-2wrh","aliases":["CVE-2023-3978","GO-2023-1988"],"summary":"Improper rendering","database_specific":{"severity":"MODERATE"}},
+			{"id":"GO-2025-1","aliases":["CVE-2025-58190"],"details":"Infinite loop.\nMore text"}`,
+	}
+	list := []Dependency{{Name: "safe", Version: "1"}, {Name: "log4j", Version: "2.14.1"}, {Name: "xnet", Version: "0.7.0"}}
+	got, err := osvServer(t, advisories, false).QueryBatch(context.Background(), list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]model.Severity{
+		"log4j@2.14.1": {"GHSA-jfh8": model.SeverityCritical, "GHSA-v4": model.SeverityMajor},
+		"xnet@0.7.0":   {"GHSA-2wrh": model.SeverityInfo, "GO-2025-1": model.SeverityMajor},
+	}
+	if len(got) != len(want) {
+		t.Errorf("vulnerable dependencies = %v", got)
+	}
+	for key, severities := range want {
+		if len(got[key]) != len(severities) {
+			t.Errorf("%s: got %+v, want %v", key, got[key], severities)
+		}
+		for _, v := range got[key] {
+			if v.Severity != severities[v.ID] || v.Summary == "" {
+				t.Errorf("%s %s: severity %v, summary %q; want severity %v", key, v.ID, v.Severity, v.Summary, severities[v.ID])
+			}
+		}
+	}
+
+	// Without details the vulnerability must still be reported.
+	got, err = osvServer(t, advisories, true).QueryBatch(context.Background(), list[1:2])
+	if v := got["log4j@2.14.1"]; err != nil || len(v) != 1 || v[0].ID != "ID-1" || v[0].Severity != model.SeverityMajor {
+		t.Errorf("details unavailable: got %+v (%v)", got, err)
 	}
 }

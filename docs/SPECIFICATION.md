@@ -19,7 +19,7 @@
 1. **Never modifies analyzed source code.** Read, analyze, build, test, and report only.
 2. **Never runs state-changing git commands.** Read-only git only (`status`, `diff`, `show`, `rev-parse`, `ls-files`).
 3. **Fail-open.** Any internal error in hook mode exits `0` (and emits a `systemMessage` when the agent is known).
-4. **Only judge the session's change.** Findings are scoped to `current - baseline` (pre-edit snapshot, reverse-reconstructed edit fragments, or `git HEAD`), so pre-existing legacy debt is never blamed on the agent.
+4. **Only judge the session's change.** Findings are scoped to `current - baseline` (pre-edit snapshot, reverse-reconstructed edit fragments, the content of already uncommitted files at `turn-start`, or `git HEAD`; a moved file keeps the baseline of its old path), so pre-existing legacy debt is never blamed on the agent.
 5. **Precision over recall.** Never check style, formatting, naming, or Javadoc. Only report real bugs, security flaws, reliability/concurrency/resilience defects, test-weakening, and AI debris.
 6. **Token economy.** Agent-facing output is compact plain-text/Markdown (ASCII by default), ranked, deduplicated, cascade-collapsed, and budgeted.
 7. **Config tamper protection (`AOG-SUP-003`).** Session config and own hook entries are frozen on first touch (`ConfigGuard`); agent edits to disable AgentOmniGuard have no effect and trigger a `BLOCKER`.

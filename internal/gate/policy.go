@@ -122,6 +122,7 @@ func (tb TurnBaseline) Record(ctx context.Context, sessionID string) {
 	}
 
 	prev, exists := tb.Store.Load(sessionID)
+	tb.snapshotUserWork(sessionID, current, prev.KnownHashes)
 	if !exists {
 		_ = tb.Store.SaveIfAbsent(sessionID, EndOfTurnState{
 			Version:     1,
@@ -143,6 +144,23 @@ func (tb TurnBaseline) Record(ctx context.Context, sessionID string) {
 	}
 	prev.TurnOpen = true
 	_ = tb.Store.Save(sessionID, prev)
+}
+
+// snapshotUserWork keeps the content of the uncommitted files, because git cannot tell later what an
+// untracked or already modified file looked like before the agent rewrote it. Files that the agent
+// may have changed in earlier turns are left out: they no longer have the content that was last
+// snapshotted (or were never snapshotted), or are in the ledger, which has its own baseline.
+func (tb TurnBaseline) snapshotUserWork(sessionID string, current, known map[string]string) {
+	tracker := change.NewTracker(tb.Paths, nil)
+	saved := tracker.TurnStartHashes(sessionID)
+	ledger := tracker.LoadLedger(sessionID).Files
+	var rels []string
+	for rel, hash := range current {
+		if _, byAgent := ledger[rel]; !byAgent && saved[rel] == known[rel] && saved[rel] != hash {
+			rels = append(rels, rel)
+		}
+	}
+	_ = tracker.SnapshotTurnStart(sessionID, rels)
 }
 
 // IsRelevantFile reports whether relPath is a source, test, build, config, or migration file

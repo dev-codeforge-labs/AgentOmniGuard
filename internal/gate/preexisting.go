@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/project"
@@ -140,15 +141,15 @@ func (g *EndOfTurnGate) runBaselineTests(
 			return nil, err
 		}
 		dst := filepath.Join(copyRoot, inStack)
-		text, existed := g.resolveBaseline(ctx, sessionID, rel)
-		if !existed {
+		base := g.resolveBaseline(ctx, sessionID, rel)
+		if base.Source == change.BaselineEmpty {
 			_ = os.Remove(dst)
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(dst, []byte(text), 0o644); err != nil {
+		if err := os.WriteFile(dst, []byte(base.Text), 0o644); err != nil {
 			return nil, err
 		}
 	}

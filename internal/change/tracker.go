@@ -23,6 +23,7 @@ type BaselineSource string
 const (
 	BaselineSnapshot      BaselineSource = "snapshot"
 	BaselineReconstructed BaselineSource = "reconstructed"
+	BaselineTurnStart     BaselineSource = "turn-start" // already uncommitted when the turn started
 	BaselineGit           BaselineSource = "git"
 	BaselineEmpty         BaselineSource = "empty"
 )
@@ -199,7 +200,7 @@ func (t *Tracker) RecordAfterEdit(ctx context.Context, event model.HookEvent) ([
 	}
 	lock1.Release()
 
-	// Phase 2 (unlocked): acquire baselines for first touches (reconstruct -> git -> empty).
+	// Phase 2 (unlocked): acquire baselines for first touches (reconstruct -> turn start -> git -> empty).
 	acquired := make(map[string]Baseline)
 	currentHashes := make(map[string]string)
 	for _, it := range items {
@@ -211,7 +212,7 @@ func (t *Tracker) RecordAfterEdit(ctx context.Context, event model.HookEvent) ([
 		}
 		currentHashes[it.rel] = contentHash(curText)
 		if it.needBase {
-			acquired[it.rel] = t.acquireBaseline(ctx, it.rel, curText, it.ch)
+			acquired[it.rel] = t.acquireBaseline(ctx, event.SessionID, it.rel, curText, it.ch)
 		}
 	}
 
@@ -273,7 +274,7 @@ func (t *Tracker) RecordAfterEdit(ctx context.Context, event model.HookEvent) ([
 	return out, nil
 }
 
-func (t *Tracker) acquireBaseline(ctx context.Context, rel, currentText string, ch model.FileChange) Baseline {
+func (t *Tracker) acquireBaseline(ctx context.Context, sessionID, rel, currentText string, ch model.FileChange) Baseline {
 	// 1. Exact reconstruction from edit fragments.
 	if len(ch.Fragments) > 0 {
 		if reconstructed, ok := ReconstructBaseline(currentText, ch.Fragments); ok {
@@ -284,14 +285,18 @@ func (t *Tracker) acquireBaseline(ctx context.Context, rel, currentText string, 
 			}
 		}
 	}
-	// 2. Git HEAD (for MOVE, query the old path).
-	if t.Git != nil {
-		gitPath := rel
-		if ch.Type == model.ChangeMove && ch.MovedFrom != "" {
-			if oldRel, ok := t.projectRel(ch.MovedFrom); ok {
-				gitPath = oldRel
-			}
+	gitPath := rel // for MOVE, the old path
+	if ch.Type == model.ChangeMove && ch.MovedFrom != "" {
+		if oldRel, ok := t.projectRel(ch.MovedFrom); ok {
+			gitPath = oldRel
 		}
+	}
+	// 2. Content the file had at TURN_START, when it was already untracked or modified.
+	if base, ok := t.ReadTurnStart(sessionID, gitPath); ok {
+		return base
+	}
+	// 3. Git HEAD.
+	if t.Git != nil {
 		if headText, found, err := t.Git.ShowHEAD(ctx, gitPath); err == nil && found {
 			return Baseline{
 				Text:        headText,
@@ -301,7 +306,7 @@ func (t *Tracker) acquireBaseline(ctx context.Context, rel, currentText string, 
 			}
 		}
 	}
-	// 3. New / untracked file: empty baseline.
+	// 4. New file: empty baseline.
 	return Baseline{
 		Text:   "",
 		Source: BaselineEmpty,
@@ -333,9 +338,7 @@ func (t *Tracker) ReadBaseline(sessionID, relPath string) (Baseline, bool) {
 func (t *Tracker) ResetBaselines(sessionID string) error {
 	if strings.TrimSpace(sessionID) != "" {
 		dir := t.Paths.SessionDir(sessionID)
-		_ = os.RemoveAll(filepath.Join(dir, "baseline"))
-		_ = os.RemoveAll(filepath.Join(dir, "config-guard"))
-		_ = os.Remove(filepath.Join(dir, "ledger.json"))
+		resetSessionBaselines(dir)
 		return nil
 	}
 	entries, err := os.ReadDir(t.Paths.SessionsDir())
@@ -349,12 +352,16 @@ func (t *Tracker) ResetBaselines(sessionID string) error {
 		if !e.IsDir() {
 			continue
 		}
-		dir := filepath.Join(t.Paths.SessionsDir(), e.Name())
-		_ = os.RemoveAll(filepath.Join(dir, "baseline"))
-		_ = os.RemoveAll(filepath.Join(dir, "config-guard"))
-		_ = os.Remove(filepath.Join(dir, "ledger.json"))
+		resetSessionBaselines(filepath.Join(t.Paths.SessionsDir(), e.Name()))
 	}
 	return nil
+}
+
+func resetSessionBaselines(sessionDir string) {
+	_ = os.RemoveAll(filepath.Join(sessionDir, "baseline"))
+	_ = os.RemoveAll(filepath.Join(sessionDir, turnStartDir))
+	_ = os.RemoveAll(filepath.Join(sessionDir, "config-guard"))
+	_ = os.Remove(filepath.Join(sessionDir, "ledger.json"))
 }
 
 // ClearState deletes session state directories (one session or all sessions).

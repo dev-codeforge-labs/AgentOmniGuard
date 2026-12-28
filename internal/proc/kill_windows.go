@@ -3,7 +3,10 @@
 package proc
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -59,6 +62,37 @@ type jobObjectExtendedLimitInfo struct {
 
 type processTreeHandle struct {
 	job syscall.Handle
+}
+
+// newCommand prepares command to run in its own process group. Batch files go through cmd.exe with a
+// command line built here: "cmd /c" drops the first and the last quote of what it gets, which breaks
+// any call with spaces in both the path and an argument, and a bare & in a file name would split it.
+func newCommand(command []string) *exec.Cmd {
+	cmd := exec.Command(command[0], command[1:]...)
+	if ext := strings.ToLower(filepath.Ext(command[0])); ext == ".cmd" || ext == ".bat" {
+		comspec := os.Getenv("ComSpec")
+		if comspec == "" {
+			comspec = "cmd.exe"
+		}
+		cmd = exec.Command(comspec)
+		configureProcessTree(cmd)
+		cmd.SysProcAttr.CmdLine = batchCommandLine(command)
+		return cmd
+	}
+	configureProcessTree(cmd)
+	return cmd
+}
+
+// batchCommandLine relies on /s: cmd.exe then removes exactly the outer pair of quotes.
+func batchCommandLine(command []string) string {
+	quoted := make([]string, len(command))
+	for i, arg := range command {
+		if i == 0 || arg == "" || strings.ContainsAny(arg, " \t\"&|<>^()") {
+			arg = `"` + strings.ReplaceAll(arg, `"`, `""`) + `"`
+		}
+		quoted[i] = arg
+	}
+	return `cmd.exe /d /s /c "` + strings.Join(quoted, " ") + `"`
 }
 
 func configureProcessTree(cmd *exec.Cmd) {

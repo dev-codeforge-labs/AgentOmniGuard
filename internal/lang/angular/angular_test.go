@@ -154,3 +154,40 @@ TOTAL: 1 FAILED, 1 SUCCESS
 		t.Fatalf("unexpected affected Angular specs: %+v", sel)
 	}
 }
+
+// testdata/esbuild-errors.txt is the untouched output of "ng build" with @angular/build 18.2, colors included.
+func TestParseRealEsbuildOutput(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "esbuild-errors.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ParseNgBuildOutput(string(data), "", "web")
+	want := []struct {
+		file      string
+		line, col int
+		msg       string
+	}{
+		{"web/src/app/app.html", 1, 1, "NG8001: 'app-foo' is not a known element:"},
+		{"web/src/app/app.html", 2, 7, "NG9: Property 'missing' does not exist on type 'App'."},
+		{"web/src/app/app.ts", 4, 3, "TS2322: Type 'string' is not assignable to type 'number'."},
+		{"web/src/app/app.ts", 5, 3, "TS2322: Type 'number' is not assignable to type 'string'."},
+		{"web/src/main.ts", 3, 19, "TS2307: Cannot find module './nope' or its corresponding type declarations."},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d errors, want %d: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if g := got[i]; g.File != w.file || g.Line != w.line || g.Column != w.col || g.Message != w.msg {
+			t.Errorf("error %d = %s:%d:%d %q, want %+v", i, g.File, g.Line, g.Column, g.Message, w)
+		}
+	}
+}
+
+func TestParseEsbuildWarningsAndErrorsWithoutLocation(t *testing.T) {
+	out := "\u25b2 [WARNING] NG8113: unused import [plugin angular-compiler]\r\n\r\n    src/a.ts:1:2:\r\n\r\n" +
+		"\u2718 [ERROR] Could not resolve \"./styles.css\"\r\n\r\n\u2718 [ERROR] Could not resolve \"./x\"\r\n\r\n    src/my app/b.ts:7:8:\r\n"
+	got := ParseNgBuildOutput(out, "", "")
+	if len(got) != 2 || got[0].File != "angular.json" || got[1].File != "src/my app/b.ts" || got[1].Line != 7 {
+		t.Errorf("got %+v", got)
+	}
+}

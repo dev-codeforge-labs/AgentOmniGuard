@@ -100,6 +100,7 @@ func (g ProcessGitClient) repoPrefix(ctx context.Context) (string, error) {
 }
 
 // DirtyFiles returns project-relative paths of all modified, staged, or untracked files under g.Dir.
+// A staged rename gives both paths, just like the deletion and the new file it consists of.
 func (g ProcessGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 	prefix, err := g.repoPrefix(ctx)
 	if err != nil {
@@ -118,21 +119,24 @@ func (g ProcessGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 		if len(rawLine) < 4 {
 			continue
 		}
-		pathPart := strings.TrimSpace(rawLine[3:])
-		// Handle renames: "old -> new"
-		if _, dst, ok := strings.Cut(pathPart, " -> "); ok {
-			pathPart = strings.TrimSpace(dst)
+		sides := []string{rawLine[3:]}
+		if src, dst, ok := strings.Cut(rawLine[3:], " -> "); ok && strings.ContainsAny(rawLine[:2], "RC") {
+			sides = []string{dst}
+			if strings.Contains(rawLine[:2], "R") {
+				sides = append(sides, src)
+			}
 		}
-		pathPart = strings.Trim(pathPart, `"`)
-		// Porcelain paths are always relative to the repository root, not to g.Dir.
-		pathPart, inProject := strings.CutPrefix(pathPart, prefix)
-		if !inProject {
-			continue
-		}
-		p := slashPath(pathPart)
-		if p != "" && !seen[p] {
-			seen[p] = true
-			out = append(out, p)
+		for _, side := range sides {
+			// Porcelain paths are always relative to the repository root, not to g.Dir.
+			side, inProject := strings.CutPrefix(strings.Trim(strings.TrimSpace(side), `"`), prefix)
+			if !inProject {
+				continue
+			}
+			p := slashPath(side)
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
 		}
 	}
 	return out, nil
