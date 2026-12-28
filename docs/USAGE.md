@@ -37,7 +37,7 @@ Exit codes of `check`: `0` nothing blocks, `1` blocking findings, `2` wrong opti
 AgentOmniGuard merges defaults → `~/.agentomniguard/config.yml` → `<repo>/agentomniguard.yml` → `--config <file>`.
 
 ```yaml
-exclude:                 # replaces the default list (build output, node_modules, ...)
+exclude:                 # replaces the default list (generated code, node_modules, ...)
   - "**/generated/**"
   - "**/*.pb.go"
 
@@ -51,6 +51,12 @@ languages:
     - typescript
     - react
     - angular
+
+build:
+  maven:
+    useDaemon: true      # use mvnd when it is on PATH and there is no wrapper
+    offlineFirst: true   # try "mvn -o" first, and go online only when something is missing
+    extraArgs: []        # also in gradle, dotnet, go, cargo, python and node
 
 fastGate:
   enabled: true
@@ -97,16 +103,35 @@ loop:
   noProgressWindow: 5    # blocked runs without fewer findings
   maxBlockedRuns: 12     # HALT + notify + AI_HANDOFF_CONTEXT.md, whatever the pattern
 
+consult:
+  enabled: false         # ask another agent CLI for a second opinion before the HALT
+  order:                 # the first one installed that is not the stuck agent
+    - gemini
+    - codex
+    - claude
+  timeoutSeconds: 300
+
+report:
+  sarif: false           # also write .agentomniguard/reports/last-report.sarif after every check
+
+state:
+  retentionDays: 7       # sessions, reports and handoffs older than this are deleted
+
 notify:
   terminalBell: true
   sound: true
   toast: true
+  consultation: false    # also notify when a second opinion arrives
   ntfy:
     enabled: false
     url: ""              # for example https://ntfy.sh/<topic>
 ```
 
 These are the settings most projects touch. [`defaults.yml`](../internal/config/defaults.yml) has every key with its default value. Unknown keys are ignored and noted in `.agentomniguard/logs/agentomniguard.log`. If the file is not valid, manual commands stop with exit code `3`; hooks keep working with the built-in defaults and tell you so at the end of every turn. A session keeps the configuration it started with, so changes take effect in the next one.
+
+`build.<tool>.extraArgs` are added to both the compilation and the tests, so use options that both accept, for example `["-Pci"]` for Maven or `["-c", "Release"]` for .NET. The exceptions: Python options only go to pytest, Node options only to vitest, jest or `ng test`, `go vet` only gets build flags such as `-tags`, and with Cargo whatever follows `"--"` only goes to the test binaries.
+
+Folders named `bin` and `build` are skipped only when a build tool writes them, that is, when they are next to a `.csproj`, a `build.gradle`, a `package.json` (only `build`) and similar files. Source folders with those names, such as `src/bin` in Rust, are checked. A configuration created by an earlier version may still list `**/bin/**` and `**/build/**` under `exclude`; delete those two lines to have them checked.
 
 > **Config Tampering Guard**: If an AI agent modifies `agentomniguard.yml` during a session to weaken severities, disable rules, or disable gates, AgentOmniGuard emits a BLOCKER finding (`AOG-SUP-003`) and ignores the weakened settings.
 
@@ -133,5 +158,5 @@ Both `agentomniguard:ignore` and `aog:ignore` prefixes are accepted. A new suppr
 AgentOmniGuard tracks repeated identical finding sets, oscillating edits (A → B → A), and zero-progress turns:
 
 1. **Strategy Hint**: Tells the agent it is repeating the same blocked state and suggests changing approach.
-2. **Second-Model Consultation** *(optional)*: Queries an alternative CLI model in the background with `AGENTOMNIGUARD_DISABLED=1` and writes `AI_SOLUTION.md`.
+2. **Second-Model Consultation** *(optional, `consult.enabled`)*: Sends the redacted handoff to another agent CLI in the background, in read-only mode and with `AGENTOMNIGUARD_DISABLED=1`. The answer is saved in `.agentomniguard/handoff/` and reaches the stuck agent with the result of its next check. If the consultation fails, the next blocked run is a HALT. You can also give an answer yourself by writing it to `AI_SOLUTION.md` in the project root.
 3. **HALT & Handoff**: Stops the loop, sends local notifications (bell/sound/toast/ntfy), and writes `AI_HANDOFF_CONTEXT.md` summarizing the failing rules, touched files, and history so you or another model can take over cleanly.

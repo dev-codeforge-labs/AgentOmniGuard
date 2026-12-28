@@ -47,7 +47,6 @@ type Settings struct {
 	NoProgressWindow     int
 	MaxBlockedRuns       int
 	MaxConsecutiveBlocks int
-	MaxSnapshots         int
 }
 
 // SettingsFromConfig builds loop Settings from AgentOmniGuard's Config.
@@ -62,7 +61,6 @@ func SettingsFromConfig(cfg *config.Config) Settings {
 		NoProgressWindow:     cfg.Loop.NoProgressWindow,
 		MaxBlockedRuns:       cfg.Loop.MaxBlockedRuns,
 		MaxConsecutiveBlocks: cfg.FullGate.MaxConsecutiveBlocks,
-		MaxSnapshots:         cfg.Loop.MaxSnapshots,
 	}
 }
 

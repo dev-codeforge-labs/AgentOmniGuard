@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,39 @@ func TestNoOpRetryIsStagnation(t *testing.T) {
 	}
 	if isNoOpRetry([]RunRecord{run, other}) || isNoOpRetry([]RunRecord{run}) {
 		t.Error("different findings, or a first run, are not a no-op retry")
+	}
+}
+
+func TestConsultationThatCannotStartIsNotAnnounced(t *testing.T) {
+	root := t.TempDir()
+	paths := state.NewPaths(root)
+	_ = paths.EnsureLayout()
+	cfg := config.Default()
+	cfg.Loop.RepeatThreshold = 2
+	cfg.Consult.Enabled = true
+	cfg.Consult.Commands = map[string]string{"gemini": "x"}
+	src := filepath.Join(root, "app.go")
+	blocking := []model.Finding{{RuleID: "AOG-SEC-001", Title: "SQL injection", Severity: model.SeverityBlocker, File: "app.go", Fingerprint: "fp"}}
+
+	guard := NewGuard(paths, &cfg, nil, map[string]string{})
+	starts := 0
+	guard.Consult = func(ConsultRequest) error { starts++; return errors.New("cannot start") }
+	apply := func(content string) model.GateResult {
+		_ = os.WriteFile(src, []byte(content), 0o644)
+		return guard.Apply(context.Background(), model.GateResult{Gate: model.GatePostEdit, Verdict: model.VerdictBlock, Blocking: blocking},
+			model.HookEvent{Agent: model.AgentClaude, Gate: model.GatePostEdit, SessionID: "s", Cwd: root}, map[string]string{"app.go": src})
+	}
+	apply("1")
+	apply("2")
+	apply("3")
+	res := apply("4")
+	if starts != 1 || res.Escalation == nil || res.Escalation.Level != 2 {
+		t.Fatalf("expected one attempt to consult at level 2, got %d and %+v", starts, res.Escalation)
+	}
+	if strings.Contains(res.Escalation.Guidance, "second opinion") {
+		t.Errorf("the agent was told to wait for an answer that will not come: %s", res.Escalation.Guidance)
+	}
+	if res = apply("5"); res.Verdict != model.VerdictHalt {
+		t.Errorf("expected HALT after the failed consultation, got %+v", res)
 	}
 }

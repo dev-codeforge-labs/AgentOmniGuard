@@ -60,6 +60,12 @@ type BuildRunner interface {
 	RunAffectedTests(ctx context.Context, stack project.Stack, changedFiles []string, opts TestOptions) (TestOutcome, error)
 }
 
+// ConfigurableRunner is a BuildRunner that follows the build.* settings.
+type ConfigurableRunner interface {
+	BuildRunner
+	WithConfig(cfg config.BuildConfig) BuildRunner
+}
+
 // DeepRequest carries repository-wide context for cross-file END_OF_TURN analyzers.
 type DeepRequest struct {
 	ProjectRoot  string
@@ -138,6 +144,9 @@ func (r *Registry) BuildRunnerFor(kind project.StackKind, cfg *config.Config) (B
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	br, ok := r.buildRunners[kind]
+	if c, configurable := br.(ConfigurableRunner); configurable && cfg != nil {
+		br = c.WithConfig(cfg.Build)
+	}
 	return br, ok
 }
 

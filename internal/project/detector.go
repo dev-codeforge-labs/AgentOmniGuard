@@ -94,7 +94,7 @@ func Detect(projectRoot string) (Repository, error) {
 
 		// C# / .NET
 		if csprojs := globExt(dir, ".csproj"); len(csprojs) > 0 {
-			repo.Stacks = append(repo.Stacks, detectCSharp(dir, rel, csprojs))
+			repo.Stacks = append(repo.Stacks, detectCSharp(absRoot, dir, rel, csprojs))
 		}
 
 		// Python
@@ -119,7 +119,31 @@ func Detect(projectRoot string) (Repository, error) {
 		}
 	}
 
+	expandReferences(repo.Stacks)
 	return repo, nil
+}
+
+// expandReferences adds to every .NET project what its references need in turn.
+func expandReferences(stacks []Stack) {
+	direct := make(map[string][]string)
+	for _, st := range stacks {
+		if st.Kind == StackCSharp {
+			direct[st.RelRoot] = st.References
+		}
+	}
+	for i := range stacks {
+		seen := map[string]bool{stacks[i].RelRoot: true}
+		var all []string
+		for pending := stacks[i].References; len(pending) > 0; pending = pending[1:] {
+			if ref := pending[0]; !seen[ref] {
+				seen[ref] = true
+				all = append(all, ref)
+				pending = append(pending[:len(pending):len(pending)], direct[ref]...)
+			}
+		}
+		sort.Strings(all)
+		stacks[i].References = all
+	}
 }
 
 // --- Java Maven ---
@@ -465,10 +489,19 @@ func detectGo(dir, rel string) Stack {
 
 // --- C# / .NET ---
 
-func detectCSharp(dir, rel string, csprojs []string) Stack {
+var projectReferenceRe = regexp.MustCompile(`<ProjectReference\s[^>]*?Include\s*=\s*["']([^"']+)["']`)
+
+func detectCSharp(repoRoot, dir, rel string, csprojs []string) Stack {
 	frameworks := map[string]bool{}
+	references := map[string]bool{}
 	for _, p := range csprojs {
 		if data, err := os.ReadFile(p); err == nil {
+			for _, m := range projectReferenceRe.FindAllStringSubmatch(string(data), -1) {
+				target := filepath.Join(dir, filepath.FromSlash(strings.ReplaceAll(m[1], `\`, "/")))
+				if fileExists(target) {
+					references[relDir(repoRoot, filepath.Dir(target))] = true
+				}
+			}
 			low := strings.ToLower(string(data))
 			for needle, fw := range map[string]string{
 				"microsoft.net.sdk.web":          "aspnet-core",
@@ -490,6 +523,7 @@ func detectCSharp(dir, rel string, csprojs []string) Stack {
 		AbsRoot:    dir,
 		BuildTool:  ToolDotnet,
 		Frameworks: sortedKeys(frameworks),
+		References: sortedKeys(references),
 	}
 }
 

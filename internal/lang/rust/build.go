@@ -10,11 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
@@ -25,8 +27,16 @@ import (
 // BuildRunner implements lang.BuildRunner for Rust using `cargo check --tests --message-format=json`
 // and `cargo test`.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.cargo.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Cargo.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a Cargo BuildRunner backed by r.
@@ -38,6 +48,14 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 }
 
 func (*BuildRunner) ID() project.StackKind { return project.StackRust }
+
+// splitExtraArgs separates the options of cargo from those after "--", which are for the test binaries.
+func (b *BuildRunner) splitExtraArgs() (cargo, harness []string) {
+	if i := slices.Index(b.extraArgs, "--"); i >= 0 {
+		return b.extraArgs[:i], b.extraArgs[i+1:]
+	}
+	return b.extraArgs, nil
+}
 
 func (b *BuildRunner) effectiveEnv() map[string]string {
 	if b.env != nil {
@@ -64,7 +82,8 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, _ []stri
 
 	args := append([]string{}, tool.Command...)
 	// Without --workspace, cargo only checks the root package when the root manifest has one.
-	args = append(args, "check", "--workspace", "--tests", "--message-format=json")
+	cargoArgs, _ := b.splitExtraArgs()
+	args = append(append(args, "check", "--workspace", "--tests", "--message-format=json"), cargoArgs...)
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
 		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("cargo check failed to start: %v", err)}}, nil
@@ -140,7 +159,8 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		maxFilters = 20
 	}
 	args := append([]string{}, tool.Command...)
-	args = append(args, "test", "--workspace")
+	cargoArgs, harnessArgs := b.splitExtraArgs()
+	args = append(append(args, "test", "--workspace"), cargoArgs...)
 
 	if strings.EqualFold(opts.Scope, "affected") || opts.Scope == "" {
 		filters := SelectAffectedRustTestFilters(stack, changedFiles, maxFilters)
@@ -152,7 +172,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 		}
 		// Multiple filters: pass `--` only when filtering unit tests by single prefix, else run crate tests
 	}
-	args = append(args, "--", "--color=never")
+	args = append(append(args, "--", "--color=never"), harnessArgs...)
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {

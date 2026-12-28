@@ -73,7 +73,13 @@ func defaultCommand(kind model.AgentKind, exe string, cfg config.ConsultConfig) 
 	}
 }
 
-// RunSync executes a single read-only consultation (used by tests and `agentomniguard handoff --consult`),
+// ErrInFlight reports that the session is already waiting for a second opinion.
+var ErrInFlight = errors.New("consultation already in flight for this session")
+
+// lockGrace is added to the time limit before the lock of a consultation that was killed is ignored.
+const lockGrace = time.Minute
+
+// RunSync executes a single read-only consultation and waits for it,
 // writing stdout to SOLUTION-<session-short>.md on exit 0. Enforces single in-flight lock per session.
 func RunSync(
 	ctx context.Context,
@@ -88,16 +94,22 @@ func RunSync(
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		return "", err
 	}
+	if timeout <= 0 {
+		timeout = 300 * time.Second
+	}
+	if info, err := os.Stat(lockPath); err == nil && time.Since(info.ModTime()) > timeout+lockGrace {
+		_ = os.Remove(lockPath)
+	}
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return "", ErrInFlight
+	}
 	if err != nil {
-		return "", errors.New("consultation already in flight for this session")
+		return "", err
 	}
 	_ = lockFile.Close()
 	defer func() { _ = os.Remove(lockPath) }()
 
-	if timeout <= 0 {
-		timeout = 300 * time.Second
-	}
 	res, err := runner.Run(ctx, proc.Request{
 		Command: candidate.Command,
 		Dir:     paths.ProjectRoot(),

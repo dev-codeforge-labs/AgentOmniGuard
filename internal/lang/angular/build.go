@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
@@ -20,8 +21,16 @@ import (
 
 // BuildRunner implements lang.BuildRunner for Angular workspaces using `ng build` and `ng test`.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.node.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Node.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs an Angular BuildRunner backed by r.
@@ -133,7 +142,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	}
 
 	args := append([]string{}, ngCmd...)
-	args = append(args, "test", "--watch=false", "--browsers=ChromeHeadless")
+	args = append(append(args, "test", "--watch=false", "--browsers=ChromeHeadless"), b.extraArgs...)
 	for _, spec := range selected {
 		args = append(args, "--include", spec)
 	}

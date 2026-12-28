@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
@@ -21,8 +22,16 @@ import (
 
 // BuildRunner implements lang.BuildRunner for Python using `python -m py_compile` and `pytest --junitxml`.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.python.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Python.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a Python BuildRunner backed by r.
@@ -169,7 +178,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	xmlPath := filepath.Join(tmpDir, "results.xml")
 
 	args := append([]string{}, baseCmd...)
-	args = append(args, "-q", "--tb=short", "--junitxml="+xmlPath)
+	args = append(append(args, "-q", "--tb=short", "--junitxml="+xmlPath), b.extraArgs...)
 	args = append(args, selected...)
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})

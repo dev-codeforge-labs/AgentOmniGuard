@@ -32,7 +32,8 @@ type dependentPackages struct {
 // findDependents asks `go list` which packages of the module use the edited ones ("./dir" patterns).
 func (b *BuildRunner) findDependents(ctx context.Context, tool []string, stack project.Stack, edited []string) (dependentPackages, error) {
 	args := append([]string{}, tool...)
-	args = append(args, "list", "-e", "-json=ImportPath,Dir,Imports,Deps,TestImports,XTestImports,Module", "./...")
+	args = append(append(args, "list", "-e"), buildFlags(b.extraArgs)...)
+	args = append(args, "-json=ImportPath,Dir,Imports,Deps,TestImports,XTestImports,Module", "./...")
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot, MaxOutputBytes: 64 * 1024 * 1024})
 	if err != nil {
 		return dependentPackages{}, err

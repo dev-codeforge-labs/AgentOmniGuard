@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/proc"
@@ -23,8 +24,16 @@ import (
 
 // BuildRunner implements lang.BuildRunner for Go stacks using `go vet` and `go test -json`.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner    proc.Runner
+	env       map[string]string
+	extraArgs []string
+}
+
+// WithConfig returns a copy that adds build.go.extraArgs to its commands.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.extraArgs = cfg.Go.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a Go BuildRunner backed by r.
@@ -53,6 +62,30 @@ func (b *BuildRunner) effectiveEnv() map[string]string {
 // maxDependentPatterns bounds the command line; Windows rejects one longer than 32k characters.
 const maxDependentPatterns = 300
 
+// packageFlags are the build flags that decide which files are compiled, and whether they take a value.
+var packageFlags = map[string]bool{
+	"tags": true, "mod": true, "modfile": true, "overlay": true,
+	"race": false, "msan": false, "asan": false, "buildvcs": false,
+}
+
+// buildFlags picks the options that go vet and go list understand, leaving out those of go test.
+func buildFlags(extra []string) []string {
+	var out []string
+	for i := 0; i < len(extra); i++ {
+		name, _, inline := strings.Cut(strings.TrimLeft(extra[i], "-"), "=")
+		takesValue, known := packageFlags[name]
+		if !known || !strings.HasPrefix(extra[i], "-") {
+			continue
+		}
+		out = append(out, extra[i])
+		if takesValue && !inline && i+1 < len(extra) {
+			i++
+			out = append(out, extra[i])
+		}
+	}
+	return out
+}
+
 // Compile runs `go vet` on the edited Go packages (which compiles AND checks vet diagnostics) and
 // type-checks the packages that depend on them, where a changed signature shows up.
 func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
@@ -72,7 +105,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 	var err error
 	if present := presentPackages(stack, pkgs); len(present) > 0 {
 		args := append([]string{}, tool.Command...)
-		args = append(args, "vet")
+		args = append(append(args, "vet"), buildFlags(b.extraArgs)...)
 		args = append(args, present...)
 		res, err = b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	}
@@ -96,7 +129,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 			// Selecting one analyzer keeps the type check but leaves out old vet warnings in
 			// packages this session did not edit.
 			args := append([]string{}, tool.Command...)
-			args = append(args, "vet", "-buildtag")
+			args = append(append(args, "vet", "-buildtag"), buildFlags(b.extraArgs)...)
 			args = append(args, deps.all...)
 			res, err = b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 			if err != nil {
@@ -169,7 +202,7 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 	}
 
 	args := append([]string{}, tool.Command...)
-	args = append(args, "test", "-json", "-count=1")
+	args = append(append(args, "test", "-json", "-count=1"), b.extraArgs...)
 	args = append(args, pkgs...)
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})

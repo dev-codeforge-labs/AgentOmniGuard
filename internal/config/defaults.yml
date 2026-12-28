@@ -2,11 +2,11 @@
 # Single source of truth for default values and known keys (except inside
 # the free-form maps "rules" and "consult.commands").
 
+# The bin and build folders written by a build tool are always skipped; the ones with source code,
+# such as src/bin in Rust, are checked.
 exclude:
   - "**/generated/**"
   - "**/target/**"
-  - "**/build/**"
-  - "**/bin/**"
   - "**/obj/**"
   - "**/node_modules/**"
   - "**/dist/**"
@@ -24,10 +24,12 @@ languages:
     - react
     - angular
 
+# extraArgs go to both the compiler and the tests, so use options that both accept
+# (python: only pytest; node: only vitest, jest or ng test; go vet: only build flags such as -tags).
 build:
   maven:
-    useDaemon: true
-    offlineFirst: true
+    useDaemon: true          # use mvnd when it is on PATH and there is no wrapper
+    offlineFirst: true       # try "mvn -o" first, and go online only when something is missing
     extraArgs: []
   gradle:
     extraArgs: []
@@ -83,19 +85,17 @@ report:
   maxChars: 6000
   ascii: true
   adviseOnPostEdit: true
-  sarif: false
+  sarif: false               # also write .agentomniguard/reports/last-report.sarif after every check
 
 loop:
   repeatThreshold: 3
   oscillationWindow: 6
   noProgressWindow: 5
   maxBlockedRuns: 12
-  maxSnapshots: 20
 
 handoff:
   copyToProjectRoot: true
   maxFileLines: 400
-  maxDiffLines: 300
   transcriptMessages: 6
   redactPatterns: []
 
@@ -114,10 +114,10 @@ notify:
   terminalBell: true
   sound: true
   toast: true
-  consultation: false
+  consultation: false        # also notify when a second opinion arrives
   ntfy:
     enabled: false
     url: ""
 
 state:
-  retentionDays: 7
+  retentionDays: 7           # sessions, reports and handoffs older than this are deleted

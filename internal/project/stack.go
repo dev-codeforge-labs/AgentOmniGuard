@@ -56,6 +56,7 @@ type Stack struct {
 	Modules     []Module  `json:"modules,omitempty"`
 	Frameworks  []string  `json:"frameworks,omitempty"`
 	JavaRelease int       `json:"javaRelease,omitempty"`
+	References  []string  `json:"references,omitempty"` // RelRoot of the .NET projects it needs, directly or not
 }
 
 // HasFramework reports whether the stack uses the given framework (case-insensitive).
@@ -76,6 +77,25 @@ func (s Stack) ContainsFile(relPath string) bool {
 		return true
 	}
 	return p == s.RelRoot || strings.HasPrefix(p, s.RelRoot+"/")
+}
+
+// CoversFile reports whether relPath is in the stack or in one of the projects it references.
+func (s Stack) CoversFile(relPath string) bool {
+	if s.ContainsFile(relPath) {
+		return true
+	}
+	for _, ref := range s.References {
+		if (Stack{RelRoot: ref}).ContainsFile(relPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Stack) isDotnetTestProject() bool {
+	name := strings.ToLower(filepath.Base(s.RelRoot))
+	return s.Kind == StackCSharp && (s.HasFramework("xunit") || s.HasFramework("nunit") || s.HasFramework("mstest") ||
+		strings.HasSuffix(name, "tests") || strings.HasSuffix(name, ".test"))
 }
 
 // Repository holds all stacks discovered under a project root.
@@ -127,6 +147,30 @@ func (r Repository) AffectedStacks(relPaths []string) []Stack {
 			if !seen[k] {
 				seen[k] = true
 				out = append(out, st)
+			}
+		}
+	}
+	return out
+}
+
+// DependentTestStacks returns the .NET test projects that reference any of the affected stacks and
+// are not affected themselves. In .NET the tests live in a project of their own.
+func (r Repository) DependentTestStacks(affected []Stack) []Stack {
+	roots := make(map[string]bool)
+	for _, st := range affected {
+		if st.Kind == StackCSharp {
+			roots[st.RelRoot] = true
+		}
+	}
+	var out []Stack
+	for _, st := range r.Stacks {
+		if !st.isDotnetTestProject() || roots[st.RelRoot] {
+			continue
+		}
+		for _, ref := range st.References {
+			if roots[ref] {
+				out = append(out, st)
+				break
 			}
 		}
 	}

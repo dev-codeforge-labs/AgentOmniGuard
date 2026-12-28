@@ -173,7 +173,7 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 			fmt.Fprintf(stderr, "Cannot list the uncommitted changes: %v\n%s\n", gitErr, hint)
 			return scope, ExitEnvironment
 		}
-		scope.files = checkableFiles(dirty, "", exclude)
+		scope.files = checkableFiles(root, dirty, "", exclude)
 		if len(scope.files) == 0 {
 			scope.notes = append(scope.notes, "Nothing to check: no uncommitted changes in supported files.")
 		}
@@ -207,7 +207,7 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 			if gitErr == nil { // files equal to HEAD cannot have new problems
 				inDir, what = dirty, "uncommitted changes in supported files"
 			}
-			found := checkableFiles(inDir, rel, exclude)
+			found := checkableFiles(root, inDir, rel, exclude)
 			if len(found) == 0 {
 				scope.notes = append(scope.notes, fmt.Sprintf("Nothing to check in %s: no %s.", rel, what))
 			}
@@ -215,7 +215,7 @@ func manualScope(ctx context.Context, root string, args []string, full bool, exc
 		case statErr != nil && !isInHEAD(ctx, gitClient, rel):
 			fmt.Fprintf(stderr, "%s does not exist.\n", arg)
 			return scope, ExitUsage
-		case len(checkableFiles([]string{rel}, "", exclude)) == 0:
+		case len(checkableFiles(root, []string{rel}, "", exclude)) == 0:
 			scope.notes = append(scope.notes, fmt.Sprintf("Not checked: %s (unsupported file type or excluded by the configuration).", rel))
 		default:
 			add(rel)
@@ -230,11 +230,11 @@ func isInHEAD(ctx context.Context, gitClient change.GitClient, rel string) bool 
 }
 
 // checkableFiles keeps the supported, not excluded files under dir ("" or "." for all).
-func checkableFiles(rels []string, dir string, exclude []string) []string {
+func checkableFiles(root string, rels []string, dir string, exclude []string) []string {
 	var out []string
 	for _, rel := range rels {
 		inDir := dir == "" || dir == "." || strings.HasPrefix(rel, dir+"/")
-		if inDir && gate.IsRelevantFile(rel) && !change.MatchesAnyGlob(exclude, rel) {
+		if inDir && gate.IsRelevantFile(rel) && !change.IsExcluded(root, exclude, rel) {
 			out = append(out, rel)
 		}
 	}
@@ -254,7 +254,7 @@ func walkFiles(root, dir string, exclude []string) []string {
 		rel = filepath.ToSlash(rel)
 		if !d.IsDir() {
 			out = append(out, rel)
-		} else if d.Name() == ".git" || (path != dir && change.MatchesAnyGlob(exclude, rel+"/x")) {
+		} else if d.Name() == ".git" || (path != dir && change.IsExcluded(root, exclude, rel+"/x")) {
 			return filepath.SkipDir
 		}
 		return nil

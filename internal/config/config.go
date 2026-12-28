@@ -131,13 +131,11 @@ type LoopConfig struct {
 	OscillationWindow int `yaml:"oscillationWindow"`
 	NoProgressWindow  int `yaml:"noProgressWindow"`
 	MaxBlockedRuns    int `yaml:"maxBlockedRuns"`
-	MaxSnapshots      int `yaml:"maxSnapshots"`
 }
 
 type HandoffConfig struct {
 	CopyToProjectRoot  bool     `yaml:"copyToProjectRoot"`
 	MaxFileLines       int      `yaml:"maxFileLines"`
-	MaxDiffLines       int      `yaml:"maxDiffLines"`
 	TranscriptMessages int      `yaml:"transcriptMessages"`
 	RedactPatterns     []string `yaml:"redactPatterns"`
 }

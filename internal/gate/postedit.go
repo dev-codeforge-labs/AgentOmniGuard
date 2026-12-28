@@ -296,7 +296,7 @@ func AnalyzeFileLocal(
 	item FileUnderCheck,
 ) (findings []model.Finding, newSups []model.Suppression, note string) {
 	rel := filepath.ToSlash(item.RelPath)
-	if cfg != nil && change.MatchesAnyGlob(cfg.Exclude, rel) {
+	if cfg != nil && change.IsExcluded(paths.ProjectRoot(), cfg.Exclude, rel) {
 		return nil, nil, ""
 	}
 

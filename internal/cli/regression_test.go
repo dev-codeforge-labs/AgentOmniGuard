@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const quietConfig = "deps:\n  osv:\n    enabled: false\nnotify:\n  sound: false\n  toast: false\n"
@@ -270,4 +271,65 @@ func TestGoFunctionWithoutBodyDoesNotBlock(t *testing.T) {
 	s.commitAll(s.root)
 	s.write("add.go", "package x\n\nfunc add(a, b int) int\n")
 	s.mustAllow(s.wrote("add.go"))
+}
+
+func TestReportSettingsAreFollowed(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{true, false} {
+		s := newSession(t, t.TempDir())
+		goModule(s, map[string]string{"a.go": "package x\n"})
+		mustWriteFile(t, filepath.Join(s.root, "agentomniguard.yml"),
+			fmt.Sprintf("report:\n  sarif: %v\nloop:\n  maxBlockedRuns: 1\ndeps:\n  osv:\n    enabled: false\nnotify:\n  sound: false\n  toast: false\n  terminalBell: %v\n", on, on))
+		s.commitAll(s.root)
+		s.prompt()
+		s.write("a.go", "package x\n\nimport \"database/sql\"\n\nfunc Q(db *sql.DB, id string) (*sql.Rows, error) {\n"+
+			"\treturn db.Query(\"SELECT * FROM t WHERE id = \" + id)\n}\n")
+		_, out := s.wrote("a.go")
+		if !strings.Contains(out, `"continue":false`) {
+			t.Fatalf("expected a HALT:\n%s", out)
+		}
+		if got := strings.Contains(out, "terminalSequence"); got != on {
+			t.Errorf("terminalBell %v: bell sent = %v\n%s", on, got, out)
+		}
+		data, _ := os.ReadFile(filepath.Join(s.root, ".agentomniguard", "reports", "last-report.sarif"))
+		if got := strings.Contains(string(data), "AOG-SEC-001"); got != on {
+			t.Errorf("sarif %v: report with the finding = %v", on, got)
+		}
+	}
+}
+
+func TestOldSessionsAreDeletedAtTheEndOfTheTurn(t *testing.T) {
+	t.Parallel()
+	s := newSession(t, t.TempDir())
+	goModule(s, map[string]string{"a.go": "package x\n"})
+	s.commitAll(s.root)
+	s.prompt()
+	old := filepath.Join(s.root, ".agentomniguard", "state", "old")
+	mustWriteFile(t, filepath.Join(old, "history.jsonl"), "{}")
+	when := time.Now().AddDate(0, 0, -8)
+	for _, p := range []string{filepath.Join(old, "history.jsonl"), old} {
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mustAllow(s.stop())
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Error("a session older than state.retentionDays is still there")
+	}
+}
+
+func TestSourceFoldersNamedLikeBuildOutputAreChecked(t *testing.T) {
+	t.Parallel()
+	s := newSession(t, t.TempDir())
+	const clean = "package build\n"
+	goModule(s, map[string]string{"internal/build/q.go": clean})
+	s.commitAll(s.root)
+	s.prompt()
+	s.write("internal/build/q.go", clean+"\nimport \"database/sql\"\n\nfunc Q(db *sql.DB, id string) (*sql.Rows, error) {\n"+
+		"\treturn db.Query(\"SELECT * FROM t WHERE id = \" + id)\n}\n")
+	code, out := s.wrote("internal/build/q.go")
+	s.mustBlock(code, out, "AOG-SEC-001")
+	if code, out := s.run("", "check", "internal/build"); code != ExitBlock || !strings.Contains(out, "AOG-SEC-001") {
+		t.Errorf("check skipped the folder: exit %d\n%s", code, out)
+	}
 }

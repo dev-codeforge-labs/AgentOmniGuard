@@ -287,7 +287,7 @@ C:\repo\src\App.csproj : error NU1101: Unable to find package Ghost.FakePkg. No 
     <UnitTestResult testName="Acme.Tests.OrderTests.Passes" outcome="Passed" />
   </Results>
 </TestRun>`
-	tf := ParseTRX([]byte(trx), "")
+	tf := ParseTRX([]byte(trx), "", "")
 	if len(tf) != 1 || tf[0].RuleID != "AOG-TEST-001" || tf[0].Line != 31 {
 		t.Fatalf("unexpected TRX parse: %+v", tf)
 	}

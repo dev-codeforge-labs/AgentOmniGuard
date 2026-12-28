@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dev-codeforge-labs/agentomniguard/internal/change"
+	"github.com/dev-codeforge-labs/agentomniguard/internal/config"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/deps"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/lang"
 	"github.com/dev-codeforge-labs/agentomniguard/internal/model"
@@ -25,8 +26,18 @@ import (
 
 // BuildRunner implements lang.BuildRunner for Maven and Gradle Java stacks.
 type BuildRunner struct {
-	runner proc.Runner
-	env    map[string]string
+	runner     proc.Runner
+	env        map[string]string
+	maven      config.MavenBuildConfig
+	gradleArgs []string
+}
+
+// WithConfig returns a copy that follows build.maven and build.gradle.
+func (b *BuildRunner) WithConfig(cfg config.BuildConfig) lang.BuildRunner {
+	c := *b
+	c.maven = cfg.Maven
+	c.gradleArgs = cfg.Gradle.ExtraArgs
+	return &c
 }
 
 // NewBuildRunner constructs a Java BuildRunner backed by r.
@@ -34,7 +45,7 @@ func NewBuildRunner(r proc.Runner) *BuildRunner {
 	if r == nil {
 		r = proc.NewRunner()
 	}
-	return &BuildRunner{runner: r}
+	return &BuildRunner{runner: r, maven: config.MavenBuildConfig{UseDaemon: true, OfflineFirst: true}}
 }
 
 func (b *BuildRunner) ID() project.StackKind { return project.StackJava }
@@ -69,7 +80,7 @@ func (b *BuildRunner) Compile(ctx context.Context, stack project.Stack, changedF
 
 func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	isWin := runtime.GOOS == "windows"
-	tool, ok := project.LocateMaven(stack.AbsRoot, true, b.effectiveEnv(), isWin)
+	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, b.effectiveEnv(), isWin)
 	if !ok {
 		return lang.BuildOutcome{
 			CompileOK: true,
@@ -77,39 +88,10 @@ func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, cha
 		}, nil
 	}
 
-	modules := affectedModules(stack, changedFiles)
-	buildArgs := func(offline bool, usePl bool) []string {
-		args := append([]string{}, tool.Command...)
-		args = append(args, "-q", "-B")
-		if offline {
-			args = append(args, "-o")
-		}
-		args = append(args, "test-compile")
-		if usePl && len(modules) > 0 {
-			args = append(args, "-pl", strings.Join(modules, ","), "-amd")
-		}
-		return args
-	}
-
-	// Try offline first for speed; if offline cache misses an artifact, retry online.
-	res, err := b.runner.Run(ctx, proc.Request{Command: buildArgs(true, true), Dir: stack.AbsRoot})
+	res, err := b.runMaven(ctx, stack, tool, affectedModules(stack, changedFiles), "test-compile")
 	if err != nil {
 		return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("Maven invocation failed: %v", err)}}, nil
 	}
-	if res.ExitCode != 0 && isOfflineCacheMiss(res.Output) {
-		res, err = b.runner.Run(ctx, proc.Request{Command: buildArgs(false, true), Dir: stack.AbsRoot})
-		if err != nil {
-			return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("Maven online retry failed: %v", err)}}, nil
-		}
-	}
-	// If -pl failed due to uncompiled sibling dependency in local repo, fall back to full reactor once.
-	if res.ExitCode != 0 && len(modules) > 0 && isUninstalledSiblingModule(res.Output) {
-		res, err = b.runner.Run(ctx, proc.Request{Command: buildArgs(false, false), Dir: stack.AbsRoot})
-		if err != nil {
-			return lang.BuildOutcome{CompileOK: true, Notes: []string{fmt.Sprintf("Maven reactor fallback failed: %v", err)}}, nil
-		}
-	}
-
 	if res.TimedOut {
 		return lang.BuildOutcome{
 			CompileOK: false,
@@ -140,6 +122,32 @@ func (b *BuildRunner) compileMaven(ctx context.Context, stack project.Stack, cha
 	return lang.BuildOutcome{CompileOK: false, Findings: findings}, nil
 }
 
+// runMaven runs goals on the given modules and the ones that depend on them.
+func (b *BuildRunner) runMaven(ctx context.Context, stack project.Stack, tool project.ToolExecutable, modules []string, goals ...string) (proc.Result, error) {
+	run := func(offline, onlyModules bool) (proc.Result, error) {
+		args := append([]string{}, tool.Command...)
+		args = append(args, "-q", "-B")
+		if offline {
+			args = append(args, "-o")
+		}
+		args = append(append(args, goals...), b.maven.ExtraArgs...)
+		if onlyModules && len(modules) > 0 {
+			args = append(args, "-pl", strings.Join(modules, ","), "-amd")
+		}
+		return b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	}
+
+	res, err := run(b.maven.OfflineFirst, true)
+	if err == nil && res.ExitCode != 0 && b.maven.OfflineFirst && isOfflineCacheMiss(res.Output) {
+		res, err = run(false, true)
+	}
+	// With -pl, Maven looks for the modules they need in the repositories, where they may not be.
+	if err == nil && res.ExitCode != 0 && len(modules) > 0 && isUninstalledSiblingModule(res.Output) {
+		res, err = run(false, false)
+	}
+	return res, err
+}
+
 func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, changedFiles []string) (lang.BuildOutcome, error) {
 	isWin := runtime.GOOS == "windows"
 	tool, ok := project.LocateGradle(stack.AbsRoot, b.effectiveEnv(), isWin)
@@ -152,6 +160,7 @@ func (b *BuildRunner) compileGradle(ctx context.Context, stack project.Stack, ch
 
 	args := append([]string{}, tool.Command...)
 	args = append(args, "-q", "--console=plain", "compileJava", "compileTestJava")
+	args = append(args, b.gradleArgs...)
 
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
@@ -213,19 +222,20 @@ func (b *BuildRunner) RunAffectedTests(ctx context.Context, stack project.Stack,
 }
 
 func (b *BuildRunner) runMavenTests(ctx context.Context, stack project.Stack, changedFiles, selected []string, startedAt time.Time) (lang.TestOutcome, error) {
-	tool, ok := project.LocateMaven(stack.AbsRoot, true, b.effectiveEnv(), runtime.GOOS == "windows")
+	tool, ok := project.LocateMaven(stack.AbsRoot, b.maven.UseDaemon, b.effectiveEnv(), runtime.GOOS == "windows")
 	if !ok {
 		return lang.TestOutcome{Notes: []string{"Maven not found; Java tests skipped."}}, nil
 	}
-	args := append([]string{}, tool.Command...)
-	args = append(args, "-q", "-B", "-o", "surefire:test", "-DfailIfNoTests=false")
+	// The selected classes are only in some of the modules; Surefire 3 has its own option for that.
+	goals := []string{"surefire:test", "-DfailIfNoTests=false", "-Dsurefire.failIfNoSpecifiedTests=false"}
+	if len(stack.Modules) > 1 {
+		// Maven only finds the classes of the other modules when they are compiled in the same run.
+		goals = append([]string{"test-compile"}, goals...)
+	}
 	if len(selected) > 0 {
-		args = append(args, "-Dtest="+strings.Join(selected, ","))
+		goals = append(goals, "-Dtest="+strings.Join(selected, ","))
 	}
-	if mods := affectedModules(stack, changedFiles); len(mods) > 0 {
-		args = append(args, "-pl", strings.Join(mods, ","), "-amd")
-	}
-	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
+	res, err := b.runMaven(ctx, stack, tool, affectedModules(stack, changedFiles), goals...)
 	if err != nil {
 		return lang.TestOutcome{Notes: []string{fmt.Sprintf("Maven test run failed to start: %v", err)}}, nil
 	}
@@ -260,6 +270,13 @@ func (b *BuildRunner) runGradleTests(ctx context.Context, stack project.Stack, s
 	for _, cls := range selected {
 		args = append(args, "--tests", cls)
 	}
+	if len(selected) > 0 && len(stack.Modules) > 1 {
+		if script, err := writeGradleFilterScript(); err == nil {
+			defer func() { _ = os.Remove(script) }()
+			args = append(args, "--init-script", script)
+		}
+	}
+	args = append(args, b.gradleArgs...)
 	res, err := b.runner.Run(ctx, proc.Request{Command: args, Dir: stack.AbsRoot})
 	if err != nil {
 		return lang.TestOutcome{Notes: []string{fmt.Sprintf("Gradle test run failed to start: %v", err)}}, nil
@@ -283,6 +300,24 @@ func (b *BuildRunner) runGradleTests(ctx context.Context, stack project.Stack, s
 		})
 	}
 	return lang.TestOutcome{Findings: findings}, nil
+}
+
+// writeGradleFilterScript creates an init script that accepts modules without any of the selected
+// classes, which otherwise fail the whole build.
+func writeGradleFilterScript() (string, error) {
+	f, err := os.CreateTemp("", "aog-*.gradle")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString("allprojects { tasks.withType(Test) { filter.failOnNoMatchingTests = false } }\n")
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // --- Affected test selection ---
@@ -531,12 +566,13 @@ func ParseUnresolvedDependencies(output, stackRelRoot, defaultManifest string) [
 
 func isOfflineCacheMiss(out string) bool {
 	low := strings.ToLower(out)
-	return strings.Contains(low, "offline mode") || strings.Contains(low, "has not been downloaded from it before")
+	return strings.Contains(low, "offline mode") || strings.Contains(low, "has not been downloaded from it before") ||
+		strings.Contains(low, "multipleartifactsnotfoundexception") // Surefire 2 looking for its JUnit provider
 }
 
 func isUninstalledSiblingModule(out string) bool {
 	low := strings.ToLower(out)
-	return strings.Contains(low, "could not resolve dependencies for project") && strings.Contains(low, "snapshot")
+	return strings.Contains(low, "could not resolve dependencies for project")
 }
 
 func summarizeBuildFailure(output string) string {
