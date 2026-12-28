@@ -22,12 +22,29 @@ func Slash(p string) string {
 }
 
 // Within returns the name of abs inside root. ok is false when abs is root itself or lies outside.
+// Either of them may go through a symbolic link that the other one does not.
 func Within(root, abs string) (rel string, ok bool) {
+	if rel, ok = within(root, abs); ok {
+		return rel, true
+	}
+	// The file may be deleted, so only its folder is resolved.
+	return within(Real(root), filepath.Join(Real(filepath.Dir(abs)), filepath.Base(abs)))
+}
+
+func within(root, abs string) (string, bool) {
 	rel, err := filepath.Rel(root, abs)
 	if err != nil || rel == "." || Escapes(rel) || filepath.IsAbs(rel) {
 		return "", false
 	}
 	return Slash(rel), true
+}
+
+// Real returns p without symbolic links, or p itself when it does not exist.
+func Real(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
 }
 
 // Escapes reports whether rel leaves the folder it is relative to. "..data" is an ordinary name.
@@ -58,9 +75,13 @@ func FromTool(raw, stackAbsRoot, stackRoot string) string {
 		p = p[1:]
 	}
 	if stackAbsRoot != "" {
-		if rel, err := filepath.Rel(stackAbsRoot, p); err == nil {
-			if name := Join(stackRoot, rel); !Escapes(name) {
-				return name
+		// Many tools print the real path of a project that was opened through a symbolic link, as
+		// every temporary folder of macOS is.
+		for _, root := range []string{stackAbsRoot, Real(stackAbsRoot)} {
+			if rel, err := filepath.Rel(root, p); err == nil {
+				if name := Join(stackRoot, rel); !Escapes(name) {
+					return name
+				}
 			}
 		}
 	}
